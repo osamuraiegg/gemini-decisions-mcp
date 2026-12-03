@@ -1,8 +1,11 @@
-# gemini-decisions-mcp
+<h1>
+  <img src="./assets/logo.svg" width="40" height="40" align="absmiddle" alt="Gemini Decisions logo" />
+  gemini-decisions-mcp
+</h1>
 
 [English](./README.md) | **日本語**
 
-**Google Gemini Decisions API (`gemini-decision-1`)** を MCP（Model Context Protocol）サーバー、Agent Skill、および Python ツールキットとして使えるようにした公開リポジトリです。**出力トークン 0（Zero Output Tokens）**・超低遅延・厳格なマルチモーダル MIME 判定を実現します。
+**Google Gemini Decisions API (`gemini-decision-1`)** を MCP（Model Context Protocol）サーバー、対話型 **Antigravity MCP App & プラグイン**、Agent Skill（`/gemini-decisions`）、および Python ツールキットとして使えるようにした公開リポジトリです。**出力トークン 0（Zero Output Tokens）**・超低遅延・厳格なマルチモーダル MIME 判定を実現します。
 
 ---
 
@@ -84,21 +87,21 @@
 ```mermaid
 flowchart TD
     subgraph Client ["Antigravity プラグイン / MCP クライアント (Antigravity, Claude Desktop, Cursor)"]
-        User["ユーザー / 対話型 MCP App UI\n(インラインカード · サイドペイン · サイドバー全画面)"]
+        User["ユーザー / 対話型 MCP App UI<br/>(インラインカード · サイドペイン · サイドバー全画面)"]
         Agent["生成モデル (System Two)"]
-        Bundle["プラグイン構成\nplugin.json · skills/gemini-decisions · rules/AGENTS.md"]
+        Bundle["プラグイン構成<br/>plugin.json · skills/gemini-decisions · rules/AGENTS.md"]
     end
 
     subgraph MCP ["gemini-decisions-mcp (MCP サーバー + MCP App)"]
-        Router["server.py (MCPServer / mcp>=2.0)\ndecision_* · open_decisions_board · app_* UI 専用ツール"]
-        UI["ui_loader.py -> assets/app.html\n(単一 HTML React/Vite UI, SEP-1865)"]
-        Store[("store.py (SQLite)\n${PLUGIN_DATA}/history.db")]
-        MIME["mime.py (STRICT_MIME_REGISTRY)\nXLSX, DOCX, PPTX, PDF, 画像, 音声, 動画の厳格 MIME 判定"]
+        Router["server.py (MCPServer / mcp>=2.0)<br/>decision_* · open_decisions_board · app_* UI 専用ツール"]
+        UI["ui_loader.py -> assets/app.html<br/>(単一 HTML React/Vite UI, SEP-1865)"]
+        Store[("store.py (SQLite)<br/>${PLUGIN_DATA}/history.db")]
+        MIME["mime.py (STRICT_MIME_REGISTRY)<br/>XLSX, DOCX, PPTX, PDF, 画像, 音声, 動画の厳格 MIME 判定"]
         SDK["client.py (google-genai v1beta)"]
     end
 
     subgraph Google ["Google AI Studio (Paid Tier 1 / AI Pro $10 クレジット)"]
-        API["Gemini Decisions API\ngemini-decision-1 (256K コンテキスト / 出力トークン 0)"]
+        API["Gemini Decisions API<br/>gemini-decision-1 (256K コンテキスト / 出力トークン 0)"]
     end
 
     User <--> Agent
@@ -123,7 +126,9 @@ flowchart TD
 | **`decision_evaluate`** / `jev_evaluate` | 並列バッチ評価 (最大 1,000 問) | 同一のマルチモーダル `state` に対し複数種類の質問を 1 パスで一括評価し、`answers`・`latency_ms`・`usage` を返却。 |
 | **`open_decisions_board`** | 対話型 MCP App UI | サイドペイン（`aux_pane`）の監査ボード、または左サイドバー全画面（`global`）の履歴・実験ワークベンチを起動（引数省略可）。 |
 
-すべてのツールで、引数 `state` に**ローカルファイルパス、テキスト、JSON オブジェクト、およびそれらの混在配列**を直接渡せます。
+すべてのツールで、引数 `state` に**ローカルファイルパス、テキスト、JSON オブジェクト、およびそれらの混在配列**を直接渡せます。また `noul` 質問の `criteria` に短縮キー（`true`/`false` や `yes`/`no`）が渡された場合も、自動的に Decisions API 正式キーの `true_description`/`false_description` へ正規化されます。
+
+これに加え、モデル非公開の UI 専用ツール 9 種（`visibility: ["app"]`：`app_list_runs`, `app_get_run`, `app_delete_run`, `app_clear_runs`, `app_rerun_decision`, `app_run_ensemble`, `app_list_presets`, `app_save_preset`, `app_delete_preset`）が MCP App UI からの履歴操作・What-if 再評価・N 回アンサンブル実行・プリセット管理を担います。
 
 ---
 
@@ -337,6 +342,9 @@ cd ui && npm install && npm run build && cd ..
 # Python ユニットテスト・Lint
 uv run --extra dev pytest -v
 uv run --extra dev ruff check src tests examples
+
+# Antigravity プラグイン構成の厳格バリデーション
+agy plugin validate --strict .
 ```
 
 UI 開発中は環境変数 `GEMINI_DECISIONS_APP_HTML` にビルド済み HTML のパスを指定すると、MCP サーバーを再起動せずにビューを開き直すだけで最新ビルドを反映できます。

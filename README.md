@@ -1,8 +1,11 @@
-# gemini-decisions-mcp
+<h1>
+  <img src="./assets/logo.svg" width="40" height="40" align="absmiddle" alt="Gemini Decisions logo" />
+  gemini-decisions-mcp
+</h1>
 
 **English** | [日本語](./README.ja.md)
 
-An MCP (Model Context Protocol) server, Agent Skill, and Python toolkit for **Google Gemini Decisions API (`gemini-decision-1`)** — built for ultra-low-latency, calibrated, **zero-output-token** multimodal judgments.
+An MCP (Model Context Protocol) server, interactive **Antigravity MCP App & Plugin**, Agent Skill (`/gemini-decisions`), and Python toolkit for **Google Gemini Decisions API (`gemini-decision-1`)** — built for ultra-low-latency, calibrated, **zero-output-token** multimodal judgments.
 
 ---
 
@@ -84,21 +87,21 @@ Follow these steps to avoid the most common setup pitfalls:
 ```mermaid
 flowchart TD
     subgraph Client ["Antigravity Plugin / MCP Clients (Antigravity, Claude Desktop, Cursor)"]
-        User["User Prompt / Interactive MCP App UI\n(Inline Card · Side Pane · Sidebar Workbench)"]
+        User["User Prompt / Interactive MCP App UI<br/>(Inline Card · Side Pane · Sidebar Workbench)"]
         Agent["Generative Agent (System Two)"]
-        Bundle["Plugin Bundle\nplugin.json · skills/gemini-decisions · rules/AGENTS.md"]
+        Bundle["Plugin Bundle<br/>plugin.json · skills/gemini-decisions · rules/AGENTS.md"]
     end
 
     subgraph MCP ["gemini-decisions-mcp (MCP Server + MCP App)"]
-        Router["server.py (MCPServer / mcp>=2.0)\ndecision_* · open_decisions_board · app_* UI tools"]
-        UI["ui_loader.py -> assets/app.html\n(Single-file React/Vite UI, SEP-1865)"]
-        Store[("store.py (SQLite)\n${PLUGIN_DATA}/history.db")]
-        MIME["mime.py (STRICT_MIME_REGISTRY)\nXLSX, DOCX, PPTX, PDF, Image, Audio, Video"]
+        Router["server.py (MCPServer / mcp>=2.0)<br/>decision_* · open_decisions_board · app_* UI tools"]
+        UI["ui_loader.py -> assets/app.html<br/>(Single-file React/Vite UI, SEP-1865)"]
+        Store[("store.py (SQLite)<br/>${PLUGIN_DATA}/history.db")]
+        MIME["mime.py (STRICT_MIME_REGISTRY)<br/>XLSX, DOCX, PPTX, PDF, Image, Audio, Video"]
         SDK["client.py (google-genai v1beta)"]
     end
 
     subgraph Google ["Google AI Studio (Paid Tier 1 / $10 AI Pro Credit)"]
-        API["Gemini Decisions API\ngemini-decision-1 (256K ctx / 0 output tokens)"]
+        API["Gemini Decisions API<br/>gemini-decision-1 (256K ctx / 0 output tokens)"]
     end
 
     User <--> Agent
@@ -123,7 +126,9 @@ Both primary (`decision_*`) and backward-compatible (`jev_*`) tool names are reg
 | **`decision_evaluate`** / `jev_evaluate` | Parallel Batch (up to 1,000) | Evaluates multiple typed questions over a shared multimodal `state` in one pass, returning `answers`, `latency_ms`, and `usage`. |
 | **`open_decisions_board`** | Interactive MCP App UI | Opens the Gemini Decisions Audit Board (`aux_pane` side pane) or full-page History & Experiment Workbench (`global` sidebar). All arguments optional. |
 
-All tools accept a file path, plain text, JSON dict, or mixed list of paths and strings in `state`.
+All tools accept a file path, plain text, JSON dict, or mixed list of paths and strings in `state`. For `noul` questions, shorthand `criteria` keys (`true`/`false`, `yes`/`no`) are automatically normalized to the Decisions API's `true_description`/`false_description` fields.
+
+In addition, 9 app-only tools (`visibility: ["app"]`, hidden from the LLM) power the MCP App UI directly (`app_list_runs`, `app_get_run`, `app_delete_run`, `app_clear_runs`, `app_rerun_decision`, `app_run_ensemble`, `app_list_presets`, `app_save_preset`, `app_delete_preset`).
 
 ---
 
@@ -334,6 +339,9 @@ cd ui && npm install && npm run build && cd ..
 # Run Python unit tests & linter
 uv run --extra dev pytest -v
 uv run --extra dev ruff check src tests examples
+
+# Validate Antigravity plugin manifest & components strictly
+agy plugin validate --strict .
 ```
 
 For fast UI iteration without restarting the MCP server, set `GEMINI_DECISIONS_APP_HTML=/path/to/src/gemini_decisions_mcp/assets/app.html` so reopening the view loads fresh builds immediately.

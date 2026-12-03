@@ -48,7 +48,7 @@ Use for confidence gating and binary hypothesis checks. Returns a calibrated pro
 **Parameters:**
 - `state`: File path (`.xlsx`, `.pdf`, `.png`, etc.), code block, log output, or comparison text.
 - `instructions`: The specific yes/no question to evaluate.
-- `criteria` (optional): `{"true": "Explanation of yes condition", "false": "Explanation of no condition"}`.
+- `criteria` (optional): `{"true_description": "Explanation of yes condition", "false_description": "Explanation of no condition"}`.
 
 ---
 
@@ -84,6 +84,9 @@ Rates input along an ordered rubric of at least two descriptive levels. Returns 
 
 ### 4. `decision_evaluate` / `jev_evaluate` (Parallel Multi-Question Evaluation)
 Evaluates up to 1,000 typed questions (`noul`, `choice`, `score`) simultaneously against the same state in a single round-trip.
+
+### 5. `open_decisions_board` (Interactive MCP App UI)
+Opens the interactive Gemini Decisions Board in Antigravity's side pane (`aux_pane`) or left sidebar full-page workbench (`global`). All arguments (`run_id`, `tab`) are optional. Use this after running `decision_evaluate` in a 2-stage review so the user can interactively tune PASS/FAIL thresholds, jump directly to referenced files, run What-if / ensemble sensitivity tests, or select specific FAIL items to send back to Stage 2.
 
 ---
 

@@ -40,3 +40,7 @@ artifacts/
 Thumbs.db
 .vscode/
 .idea/
+
+# Frontend build deps (keep bundled src/gemini_decisions_mcp/assets/app.html tracked)
+ui/node_modules/
+ui/dist/

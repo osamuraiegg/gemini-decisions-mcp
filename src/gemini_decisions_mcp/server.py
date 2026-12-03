@@ -1,45 +1,271 @@
-"""MCP Server exposing Google Gemini Decisions API primitives."""
+"""MCP Server exposing Google Gemini Decisions API primitives and MCP App UI."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import statistics
 import time
+from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 from .client import DecisionsClient
 from .formatting import format_answer, get_field
 from .mime import normalize_input
+from .store import DecisionStore
+from .ui_loader import APP_MIME_TYPE, APP_URI, load_app_html
+
+INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
+BOARD_UI_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Decisions Board"},
+            {"type": "global", "title": "Gemini Decisions"},
+        ]
+    },
+}
+APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+
+
+def _summarize_noul(
+    question_id: str, answer: dict[str, Any], usage: dict[str, Any], latency_ms: float
+) -> str:
+    prob = float(answer.get("probability", 0.0))
+    conf = float(answer.get("confidence", 0.0))
+    verdict = "YES" if prob >= 0.5 else "NO"
+    return (
+        f"[noul:{question_id}] {verdict} (p={prob:.3f}, conf={conf:.3f}) | "
+        f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+    )
+
+
+def _summarize_choice(
+    question_id: str, answer: dict[str, Any], usage: dict[str, Any], latency_ms: float
+) -> str:
+    choice = answer.get("choice")
+    conf = float(answer.get("confidence", 0.0))
+    probs = answer.get("probabilities", {}) or {}
+    top_items = sorted(probs.items(), key=lambda kv: float(kv[1]), reverse=True)[:3]
+    top_str = ", ".join(f"{k}:{float(v):.2f}" for k, v in top_items)
+    extra = f" | top: {top_str}" if top_str else ""
+    return (
+        f"[choice:{question_id}] {choice} (conf={conf:.3f}){extra} | "
+        f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+    )
+
+
+def _summarize_score(
+    question_id: str, answer: dict[str, Any], usage: dict[str, Any], latency_ms: float
+) -> str:
+    score = float(answer.get("score", 0.0))
+    conf = float(answer.get("confidence", 0.0))
+    legend = answer.get("legend", {}) or {}
+    max_level = max((int(k) for k in legend if str(k).isdigit()), default=0)
+    scale = f"/{max_level}" if max_level > 0 else ""
+    return (
+        f"[score:{question_id}] {score:.2f}{scale} (conf={conf:.3f}) | "
+        f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+    )
+
+
+def _summarize_evaluate(
+    questions: dict[str, dict[str, Any]],
+    answers: dict[str, dict[str, Any]],
+    usage: dict[str, Any],
+    latency_ms: float,
+) -> str:
+    lines: list[str] = [
+        (
+            f"[evaluate] {len(answers)} questions | "
+            f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+        )
+    ]
+    for q_id, ans in answers.items():
+        q_type = questions.get(q_id, {}).get("type", "unknown")
+        if q_type == "noul" or "probability" in ans:
+            p = float(ans.get("probability", 0.0))
+            tag = "PASS" if p >= 0.7 else ("FAIL" if p <= 0.3 else "REVIEW")
+            lines.append(f"- {q_id} (noul): {tag} p={p:.3f}")
+        elif q_type == "choice" or "choice" in ans:
+            lines.append(
+                f"- {q_id} (choice): {ans.get('choice')} (conf={float(ans.get('confidence', 0.0)):.2f})"
+            )
+        elif q_type == "score" or "score" in ans:
+            lines.append(
+                f"- {q_id} (score): {float(ans.get('score', 0.0)):.2f} "
+                f"(conf={float(ans.get('confidence', 0.0)):.2f})"
+            )
+        else:
+            lines.append(f"- {q_id}: {ans}")
+    return "\n".join(lines)
+
+
+def _aggregate_ensemble(
+    questions: dict[str, dict[str, Any]],
+    per_run_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute per-question ensemble statistics across repeated Decisions API calls."""
+    aggregated: dict[str, Any] = {}
+    for q_id, q_cfg in questions.items():
+        q_type = q_cfg.get("type", "unknown")
+        samples = [r["answers"].get(q_id, {}) for r in per_run_results]
+
+        if q_type == "noul":
+            probs = [float(s.get("probability", 0.0)) for s in samples]
+            mean_p = statistics.fmean(probs) if probs else 0.0
+            med_p = statistics.median(probs) if probs else 0.0
+            stdev_p = statistics.pstdev(probs) if len(probs) > 1 else 0.0
+            yes_votes = sum(1 for p in probs if p >= 0.5)
+            aggregated[q_id] = {
+                "type": "noul",
+                "probability": round(mean_p, 4),
+                "is_likely": mean_p >= 0.5,
+                "confidence": round(max(mean_p, 1.0 - mean_p), 4),
+                "mean_probability": round(mean_p, 4),
+                "median_probability": round(med_p, 4),
+                "min_probability": round(min(probs), 4) if probs else 0.0,
+                "max_probability": round(max(probs), 4) if probs else 0.0,
+                "stdev_probability": round(stdev_p, 4),
+                "yes_votes": yes_votes,
+                "no_votes": len(probs) - yes_votes,
+                "samples": probs,
+            }
+        elif q_type == "score":
+            scores = [float(s.get("score", 0.0)) for s in samples]
+            mean_s = statistics.fmean(scores) if scores else 0.0
+            med_s = statistics.median(scores) if scores else 0.0
+            stdev_s = statistics.pstdev(scores) if len(scores) > 1 else 0.0
+            legend = samples[0].get("legend", {}) if samples else {}
+            aggregated[q_id] = {
+                "type": "score",
+                "score": round(mean_s, 4),
+                "confidence": round(
+                    statistics.fmean([float(s.get("confidence", 0.0)) for s in samples]), 4
+                )
+                if samples
+                else 0.0,
+                "legend": legend,
+                "mean_score": round(mean_s, 4),
+                "median_score": round(med_s, 4),
+                "min_score": round(min(scores), 4) if scores else 0.0,
+                "max_score": round(max(scores), 4) if scores else 0.0,
+                "stdev_score": round(stdev_s, 4),
+                "samples": scores,
+            }
+        elif q_type == "choice":
+            choices = [s.get("choice") for s in samples]
+            counts = Counter(c for c in choices if c is not None)
+            majority_choice, top_votes = counts.most_common(1)[0] if counts else (None, 0)
+            all_keys: set[str] = set()
+            for s in samples:
+                all_keys.update((s.get("probabilities") or {}).keys())
+            mean_probs = {
+                k: round(
+                    statistics.fmean([float((s.get("probabilities") or {}).get(k, 0.0)) for s in samples]),
+                    4,
+                )
+                for k in sorted(all_keys)
+            }
+            aggregated[q_id] = {
+                "type": "choice",
+                "choice": majority_choice,
+                "confidence": round(top_votes / len(samples), 4) if samples else 0.0,
+                "agreement_rate": round(top_votes / len(samples), 4) if samples else 0.0,
+                "vote_counts": dict(counts),
+                "probabilities": mean_probs,
+                "samples": choices,
+            }
+        else:
+            aggregated[q_id] = {"type": q_type, "samples": samples}
+    return aggregated
+
+
+def _tool_result(summary_text: str, payload: dict[str, Any]) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary_text)],
+        structured_content=payload,
+    )
+
+
+def _normalize_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Normalize question definitions for Google Gemini Decisions API compatibility.
+
+    In particular, ``noul`` questions expect ``true_description`` / ``false_description``
+    inside ``criteria``. Map common shorthand keys (``true``/``false``, ``yes``/``no``)
+    transparently so callers and saved templates do not fail with HTTP 400.
+    """
+    normalized: dict[str, dict[str, Any]] = {}
+    for q_id, raw_cfg in questions.items():
+        cfg = dict(raw_cfg)
+        if cfg.get("type") == "noul" and isinstance(cfg.get("criteria"), dict):
+            raw_criteria = cfg["criteria"]
+            mapped: dict[str, str] = {}
+            for key, val in raw_criteria.items():
+                if val is None:
+                    continue
+                if key in ("true", "yes", "true_description"):
+                    mapped["true_description"] = str(val)
+                elif key in ("false", "no", "false_description"):
+                    mapped["false_description"] = str(val)
+                else:
+                    mapped[str(key)] = str(val)
+            if mapped:
+                cfg["criteria"] = mapped
+            else:
+                cfg.pop("criteria", None)
+        normalized[q_id] = cfg
+    return normalized
 
 
 def create_server(
     default_api_key: str | None = None,
     include_legacy_aliases: bool = True,
+    data_dir: str | Path | None = None,
+    app_html_path: str | Path | None = None,
 ) -> MCPServer:
-    """Create and configure the Gemini Decisions MCP Server."""
+    """Create and configure the Gemini Decisions MCP Server with MCP App UI."""
     server = MCPServer(
         name="gemini-decisions",
         instructions=(
             "MCP server routing System One decision and evaluation requests to Google Gemini "
             "Decisions API (gemini-decision-1). Supports multimodal input (Excel, Word, "
-            "PowerPoint, PDF, Images, Audio, Video, Text) with zero output tokens and calibrated "
-            "probabilities."
+            "PowerPoint, PDF, Images, Audio, Video, Text) with zero output tokens, calibrated "
+            "probabilities, and an interactive Antigravity MCP App UI (inline cards, side-pane "
+            "audit board, and sidebar history/experiment workbench)."
         ),
     )
     decisions_client = DecisionsClient(default_api_key=default_api_key)
+    store = DecisionStore(data_dir=data_dir)
 
-    async def _handle_evaluate(
+    @server.resource(
+        APP_URI,
+        name="Gemini Decisions App",
+        title="Gemini Decisions UI",
+        description="Interactive MCP App UI for Gemini Decisions (inline, side pane, and full page).",
+        mime_type=APP_MIME_TYPE,
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def gemini_decisions_app_html() -> str:
+        return load_app_html(app_html_path)
+
+    async def _raw_evaluate(
         state: str | dict[str, Any] | list[Any],
         questions: dict[str, dict[str, Any]],
         model: str = "gemini-decision-1",
         api_key: str | None = None,
     ) -> dict[str, Any]:
         normalized_input = normalize_input(state)
+        normalized_questions = _normalize_questions(questions)
         started = time.perf_counter()
         res = await decisions_client.create_decision(
             input_data=normalized_input,
-            questions=questions,
+            questions=normalized_questions,
             model=model,
             api_key=api_key,
         )
@@ -58,8 +284,11 @@ def create_server(
 
         raw_usage = get_field(res, "usage", {})
         usage = {
-            "input_tokens": get_field(
-                raw_usage, "input_tokens", get_field(raw_usage, "total_input_tokens", 0)
+            "input_tokens": int(
+                get_field(
+                    raw_usage, "input_tokens", get_field(raw_usage, "total_input_tokens", 0)
+                )
+                or 0
             ),
             "output_tokens": 0,
         }
@@ -71,6 +300,51 @@ def create_server(
             "model": model,
         }
 
+    async def _handle_evaluate(
+        state: str | dict[str, Any] | list[Any],
+        questions: dict[str, dict[str, Any]],
+        model: str = "gemini-decision-1",
+        api_key: str | None = None,
+        tool_name: str = "decision_evaluate",
+        label: str | None = None,
+    ) -> CallToolResult:
+        eval_res = await _raw_evaluate(
+            state=state,
+            questions=questions,
+            model=model,
+            api_key=api_key,
+        )
+        summary = _summarize_evaluate(
+            questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
+        )
+        stored = store.save_run(
+            tool_name=tool_name,
+            kind="evaluate",
+            model=model,
+            latency_ms=eval_res["latency_ms"],
+            input_tokens=eval_res["usage"]["input_tokens"],
+            state=state,
+            questions=questions,
+            answers=eval_res["answers"],
+            summary_text=summary,
+            label=label,
+        )
+        payload = {
+            "view": "inline",
+            "kind": "evaluate",
+            "run_id": stored["id"],
+            "created_at": stored["created_at"],
+            "answers": eval_res["answers"],
+            "questions": questions,
+            "state_preview": stored["state_preview"],
+            "file_paths": stored["file_paths"],
+            "summary_text": summary,
+            "usage": eval_res["usage"],
+            "latency_ms": eval_res["latency_ms"],
+            "model": model,
+        }
+        return _tool_result(summary, payload)
+
     async def _handle_noul(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
@@ -78,30 +352,53 @@ def create_server(
         model: str = "gemini-decision-1",
         question_id: str = "noul",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         q_def: dict[str, Any] = {
             "type": "noul",
             "instructions": instructions,
         }
         if criteria:
             q_def["criteria"] = criteria
+        questions = {question_id: q_def}
 
-        eval_res = await _handle_evaluate(
+        eval_res = await _raw_evaluate(
             state=state,
-            questions={question_id: q_def},
+            questions=questions,
             model=model,
             api_key=api_key,
         )
         answer = eval_res["answers"].get(question_id, {})
-        return {
+        summary = _summarize_noul(question_id, answer, eval_res["usage"], eval_res["latency_ms"])
+        stored = store.save_run(
+            tool_name="decision_noul",
+            kind="noul",
+            model=model,
+            latency_ms=eval_res["latency_ms"],
+            input_tokens=eval_res["usage"]["input_tokens"],
+            state=state,
+            questions=questions,
+            answers=eval_res["answers"],
+            summary_text=summary,
+        )
+        payload = {
+            "view": "inline",
+            "kind": "noul",
+            "run_id": stored["id"],
+            "created_at": stored["created_at"],
             "question_id": question_id,
             "probability": answer.get("probability", 0.0),
             "is_likely": answer.get("is_likely", False),
             "confidence": answer.get("confidence", 0.0),
+            "answers": eval_res["answers"],
+            "questions": questions,
+            "state_preview": stored["state_preview"],
+            "file_paths": stored["file_paths"],
+            "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
             "model": model,
         }
+        return _tool_result(summary, payload)
 
     async def _handle_choice(
         state: str | dict[str, Any] | list[Any],
@@ -110,28 +407,51 @@ def create_server(
         model: str = "gemini-decision-1",
         question_id: str = "choice",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         q_def = {
             "type": "choice",
             "instructions": instructions,
             "criteria": criteria,
         }
-        eval_res = await _handle_evaluate(
+        questions = {question_id: q_def}
+        eval_res = await _raw_evaluate(
             state=state,
-            questions={question_id: q_def},
+            questions=questions,
             model=model,
             api_key=api_key,
         )
         answer = eval_res["answers"].get(question_id, {})
-        return {
+        summary = _summarize_choice(question_id, answer, eval_res["usage"], eval_res["latency_ms"])
+        stored = store.save_run(
+            tool_name="decision_choice",
+            kind="choice",
+            model=model,
+            latency_ms=eval_res["latency_ms"],
+            input_tokens=eval_res["usage"]["input_tokens"],
+            state=state,
+            questions=questions,
+            answers=eval_res["answers"],
+            summary_text=summary,
+        )
+        payload = {
+            "view": "inline",
+            "kind": "choice",
+            "run_id": stored["id"],
+            "created_at": stored["created_at"],
             "question_id": question_id,
             "choice": answer.get("choice"),
             "confidence": answer.get("confidence", 0.0),
             "probabilities": answer.get("probabilities", {}),
+            "answers": eval_res["answers"],
+            "questions": questions,
+            "state_preview": stored["state_preview"],
+            "file_paths": stored["file_paths"],
+            "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
             "model": model,
         }
+        return _tool_result(summary, payload)
 
     async def _handle_score(
         state: str | dict[str, Any] | list[Any],
@@ -140,29 +460,52 @@ def create_server(
         model: str = "gemini-decision-1",
         question_id: str = "score",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         q_def = {
             "type": "score",
             "instructions": instructions,
             "criteria": criteria,
         }
-        eval_res = await _handle_evaluate(
+        questions = {question_id: q_def}
+        eval_res = await _raw_evaluate(
             state=state,
-            questions={question_id: q_def},
+            questions=questions,
             model=model,
             api_key=api_key,
         )
         answer = eval_res["answers"].get(question_id, {})
-        return {
+        summary = _summarize_score(question_id, answer, eval_res["usage"], eval_res["latency_ms"])
+        stored = store.save_run(
+            tool_name="decision_score",
+            kind="score",
+            model=model,
+            latency_ms=eval_res["latency_ms"],
+            input_tokens=eval_res["usage"]["input_tokens"],
+            state=state,
+            questions=questions,
+            answers=eval_res["answers"],
+            summary_text=summary,
+        )
+        payload = {
+            "view": "inline",
+            "kind": "score",
+            "run_id": stored["id"],
+            "created_at": stored["created_at"],
             "question_id": question_id,
             "score": answer.get("score", 0.0),
             "confidence": answer.get("confidence", 0.0),
             "legend": answer.get("legend", {}),
             "probabilities": answer.get("probabilities", {}),
+            "answers": eval_res["answers"],
+            "questions": questions,
+            "state_preview": stored["state_preview"],
+            "file_paths": stored["file_paths"],
+            "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
             "model": model,
         }
+        return _tool_result(summary, payload)
 
     _EVALUATE_DESC = (
         "Evaluate multimodal state (Excel, Word, PPTX, PDF, media, code, text) "
@@ -186,8 +529,10 @@ def create_server(
         questions: dict[str, dict[str, Any]],
         model: str = "gemini-decision-1",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
-        return await _handle_evaluate(state=state, questions=questions, model=model, api_key=api_key)
+    ) -> CallToolResult:
+        return await _handle_evaluate(
+            state=state, questions=questions, model=model, api_key=api_key
+        )
 
     async def decision_noul(
         state: str | dict[str, Any] | list[Any],
@@ -196,7 +541,7 @@ def create_server(
         model: str = "gemini-decision-1",
         question_id: str = "noul",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         return await _handle_noul(
             state=state,
             instructions=instructions,
@@ -213,7 +558,7 @@ def create_server(
         model: str = "gemini-decision-1",
         question_id: str = "choice",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         return await _handle_choice(
             state=state,
             instructions=instructions,
@@ -230,7 +575,7 @@ def create_server(
         model: str = "gemini-decision-1",
         question_id: str = "score",
         api_key: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> CallToolResult:
         return await _handle_score(
             state=state,
             instructions=instructions,
@@ -241,16 +586,229 @@ def create_server(
         )
 
     tool_specs = [
-        ("decision_evaluate", "jev_evaluate", decision_evaluate, _EVALUATE_DESC),
-        ("decision_noul", "jev_noul", decision_noul, _NOUL_DESC),
-        ("decision_choice", "jev_choice", decision_choice, _CHOICE_DESC),
-        ("decision_score", "jev_score", decision_score, _SCORE_DESC),
+        ("decision_evaluate", "jev_evaluate", decision_evaluate, _EVALUATE_DESC, "Parallel Decision Evaluation"),
+        ("decision_noul", "jev_noul", decision_noul, _NOUL_DESC, "Binary Decision (Noul)"),
+        ("decision_choice", "jev_choice", decision_choice, _CHOICE_DESC, "Categorical Decision (Choice)"),
+        ("decision_score", "jev_score", decision_score, _SCORE_DESC, "Rubric Decision (Score)"),
     ]
 
-    for primary_name, legacy_name, fn, desc in tool_specs:
-        server.add_tool(fn, name=primary_name, description=desc)
+    for primary_name, legacy_name, fn, desc, title in tool_specs:
+        server.add_tool(
+            fn,
+            name=primary_name,
+            title=title,
+            description=desc,
+            meta=INLINE_UI_META,
+        )
         if include_legacy_aliases:
-            server.add_tool(fn, name=legacy_name, description=desc)
+            server.add_tool(
+                fn,
+                name=legacy_name,
+                title=title,
+                description=desc,
+                meta=INLINE_UI_META,
+            )
+
+    # --- Entrypoint tool for Side Pane (aux_pane) & Sidebar Full Page (global) ---
+    async def open_decisions_board(
+        run_id: str | None = None,
+        tab: str | None = None,
+    ) -> CallToolResult:
+        """Open the interactive Gemini Decisions Audit Board / Workbench."""
+        active_run = store.get_run(run_id) if run_id else store.get_latest_run()
+        listing = store.list_runs(limit=30, offset=0, include_details=False)
+        presets = store.list_presets()
+        stats = listing["stats"]
+
+        summary = (
+            f"Opened Gemini Decisions Board ({stats['total_runs']} saved runs, "
+            f"{len(presets)} presets)."
+        )
+        if active_run:
+            summary += f" Latest run: {active_run['id']} ({active_run['kind']})."
+
+        payload = {
+            "view": "board",
+            "tab": tab or "audit",
+            "active_run": active_run,
+            "runs": listing["runs"],
+            "total_runs": listing["total"],
+            "stats": stats,
+            "presets": presets,
+        }
+        return _tool_result(summary, payload)
+
+    server.add_tool(
+        open_decisions_board,
+        name="open_decisions_board",
+        title="Decisions Board",
+        description=(
+            "Open the Gemini Decisions interactive Audit Board (side pane) or full-page "
+            "History & Experiment Workbench (sidebar). All arguments are optional."
+        ),
+        meta=BOARD_UI_META,
+    )
+
+    # --- App-only tools (hidden from the model, callable only by the MCP App UI) ---
+    async def app_list_runs(
+        limit: int = 50,
+        offset: int = 0,
+        kind: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        return store.list_runs(
+            limit=limit, offset=offset, kind=kind, search=search, include_details=False
+        )
+
+    async def app_get_run(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise ToolError(f"Run not found: {run_id}")
+        return {"run": run}
+
+    async def app_delete_run(run_id: str) -> dict[str, Any]:
+        deleted = store.delete_run(run_id)
+        return {"deleted": deleted, "run_id": run_id}
+
+    async def app_clear_runs() -> dict[str, Any]:
+        count = store.clear_runs()
+        return {"cleared": count}
+
+    async def app_rerun_decision(
+        state: str | dict[str, Any] | list[Any],
+        questions: dict[str, dict[str, Any]],
+        model: str = "gemini-decision-1",
+        label: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        if not questions:
+            raise ToolError("At least one question is required.")
+        eval_res = await _raw_evaluate(
+            state=state,
+            questions=questions,
+            model=model,
+            api_key=api_key,
+        )
+        if len(questions) == 1:
+            q_id, q_cfg = next(iter(questions.items()))
+            q_type = q_cfg.get("type", "evaluate")
+            ans = eval_res["answers"].get(q_id, {})
+            if q_type == "noul":
+                summary = _summarize_noul(q_id, ans, eval_res["usage"], eval_res["latency_ms"])
+                kind = "noul"
+            elif q_type == "choice":
+                summary = _summarize_choice(q_id, ans, eval_res["usage"], eval_res["latency_ms"])
+                kind = "choice"
+            elif q_type == "score":
+                summary = _summarize_score(q_id, ans, eval_res["usage"], eval_res["latency_ms"])
+                kind = "score"
+            else:
+                summary = _summarize_evaluate(
+                    questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
+                )
+                kind = "evaluate"
+        else:
+            summary = _summarize_evaluate(
+                questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
+            )
+            kind = "evaluate"
+
+        stored = store.save_run(
+            tool_name="app_rerun_decision",
+            kind=kind,
+            model=model,
+            latency_ms=eval_res["latency_ms"],
+            input_tokens=eval_res["usage"]["input_tokens"],
+            state=state,
+            questions=questions,
+            answers=eval_res["answers"],
+            summary_text=summary,
+            label=label or "UI Evaluation",
+        )
+        return {"run": stored}
+
+    async def app_run_ensemble(
+        state: str | dict[str, Any] | list[Any],
+        questions: dict[str, dict[str, Any]],
+        runs: int = 3,
+        model: str = "gemini-decision-1",
+        label: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        if not questions:
+            raise ToolError("At least one question is required.")
+        num_runs = max(2, min(int(runs), 7))
+        started = time.perf_counter()
+        per_run = await asyncio.gather(
+            *[
+                _raw_evaluate(state=state, questions=questions, model=model, api_key=api_key)
+                for _ in range(num_runs)
+            ]
+        )
+        total_latency_ms = round((time.perf_counter() - started) * 1000, 1)
+        total_input_tokens = sum(r["usage"]["input_tokens"] for r in per_run)
+        aggregated = _aggregate_ensemble(questions, list(per_run))
+
+        summary = (
+            f"[ensemble x{num_runs}] {len(questions)} questions | "
+            f"{total_input_tokens} total in tokens | {total_latency_ms:.1f}ms wall"
+        )
+        stored = store.save_run(
+            tool_name="app_run_ensemble",
+            kind="ensemble",
+            model=model,
+            latency_ms=total_latency_ms,
+            input_tokens=total_input_tokens,
+            state=state,
+            questions=questions,
+            answers=aggregated,
+            summary_text=summary,
+            label=label or f"Ensemble x{num_runs}",
+        )
+        return {
+            "run": stored,
+            "runs_count": num_runs,
+            "per_run_latencies_ms": [r["latency_ms"] for r in per_run],
+        }
+
+    async def app_list_presets() -> dict[str, Any]:
+        return {"presets": store.list_presets()}
+
+    async def app_save_preset(
+        name: str,
+        kind: str,
+        questions: dict[str, dict[str, Any]],
+        description: str = "",
+        default_state: str = "",
+        preset_id: str | None = None,
+    ) -> dict[str, Any]:
+        preset = store.save_preset(
+            name=name,
+            kind=kind,
+            questions=questions,
+            description=description,
+            default_state=default_state,
+            preset_id=preset_id,
+        )
+        return {"preset": preset}
+
+    async def app_delete_preset(preset_id: str) -> dict[str, Any]:
+        deleted = store.delete_preset(preset_id)
+        return {"deleted": deleted, "preset_id": preset_id}
+
+    app_only_tools = [
+        ("app_list_runs", app_list_runs, "List saved decision runs and aggregate metrics."),
+        ("app_get_run", app_get_run, "Fetch full details for a single saved run."),
+        ("app_delete_run", app_delete_run, "Delete a single run from history."),
+        ("app_clear_runs", app_clear_runs, "Clear all saved decision runs."),
+        ("app_rerun_decision", app_rerun_decision, "Execute a What-if or Playground decision directly from the UI."),
+        ("app_run_ensemble", app_run_ensemble, "Execute repeated parallel calls and compute ensemble statistics."),
+        ("app_list_presets", app_list_presets, "List built-in and user-defined question presets."),
+        ("app_save_preset", app_save_preset, "Create or update a reusable question preset."),
+        ("app_delete_preset", app_delete_preset, "Delete a user-defined preset."),
+    ]
+    for name, fn, desc in app_only_tools:
+        server.add_tool(fn, name=name, description=desc, meta=APP_ONLY_META)
 
     return server
 
@@ -268,11 +826,23 @@ def main() -> None:
         action="store_true",
         help="Register only decision_* tools without jev_* compatibility aliases.",
     )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Directory for SQLite history and presets (defaults to GEMINI_DECISIONS_DATA_DIR or ~/.local/share/gemini-decisions-mcp).",
+    )
+    parser.add_argument(
+        "--app-html",
+        default=None,
+        help="Optional override path to the single-file MCP App HTML (for UI hot-reload development).",
+    )
     args = parser.parse_args()
 
     server = create_server(
         default_api_key=args.api_key,
         include_legacy_aliases=not args.no_legacy_aliases,
+        data_dir=args.data_dir,
+        app_html_path=args.app_html,
     )
     server.run(transport="stdio")
 

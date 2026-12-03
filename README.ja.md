@@ -107,8 +107,20 @@ flowchart TD
 | **`decision_choice`** / `jev_choice` | 多肢選択 (2〜255 択) | 選択された `choice`、`confidence`、全候補の確率分布 `probabilities`、`latency_ms`、`usage` を返却。 |
 | **`decision_score`** / `jev_score` | ルーブリック採点 (2〜255 段階) | 確率加重の期待値 `score`、`confidence`、`legend`、`probabilities`、`latency_ms`、`usage` を返却。 |
 | **`decision_evaluate`** / `jev_evaluate` | 並列バッチ評価 (最大 1,000 問) | 同一のマルチモーダル `state` に対し複数種類の質問を 1 パスで一括評価し、`answers`・`latency_ms`・`usage` を返却。 |
+| **`open_decisions_board`** | 対話型 MCP App UI | サイドペイン（`aux_pane`）の監査ボード、または左サイドバー全画面（`global`）の履歴・実験ワークベンチを起動（引数省略可）。 |
 
 すべてのツールで、引数 `state` に**ローカルファイルパス、テキスト、JSON オブジェクト、およびそれらの混在配列**を直接渡せます。
+
+---
+
+## MCP App UI と Antigravity プラグイン
+
+`gemini-decisions-mcp` は自己完結型の単一 HTML **MCP App**（`ui://gemini-decisions/app.html`、SEP-1865 + Antigravity 拡張）とローカル SQLite 履歴ストア（`--data-dir` / `GEMINI_DECISIONS_DATA_DIR`）を同梱しています。
+
+- **チャット内インラインカード**: `decision_noul` / `decision_choice` / `decision_score` / `decision_evaluate` の結果を、確率ゲージ・分布バー・PASS/FAIL しきい値スライダー・ファイルジャンプ・Stage 2 送信ボタン付きで可視化。
+- **サイドペイン（`aux_pane`）**: `+` メニューまたは `open_decisions_board` から **Decisions Board** を開き、並列監査結果の絞り込み・ソート、What-if 再評価（元結果との差分表示）、選択項目の Stage 2 レビュー送信が可能。
+- **サイドバー全画面（`global`）**: 左サイドバーの **Gemini Decisions** から、履歴検索・累計トークン/レイテンシ分析・TSV/JSON/Markdown エクスポート・Playground & アンサンブル検証・再利用プリセット管理が可能。
+- **Antigravity プラグイン同梱（`plugin/`）**: `ln -s /path/to/gemini-decisions-mcp/plugin ~/.gemini/config/plugins/gemini-decisions` でシンボリックリンク導入（または `plugin/` をコピーして `mcp_config.json` に `GEMINI_DECISIONS_REPO` を設定、もしくは `uv tool install .`）することで、MCP サーバー（`gemini-decisions_decisions`）・UI・`system-one-decision` スキル・System One ルールを 1 ユニットで一括管理できます。
 
 ---
 
@@ -263,9 +275,15 @@ uv run python examples/04_ensemble_safety_gate.py
 ## 開発・テスト
 
 ```bash
+# 単一 HTML の MCP App UI をビルド -> src/gemini_decisions_mcp/assets/app.html
+cd ui && npm install && npm run build && cd ..
+
+# Python ユニットテスト・Lint
 uv run --extra dev pytest -v
 uv run --extra dev ruff check src tests examples
 ```
+
+UI 開発中は環境変数 `GEMINI_DECISIONS_APP_HTML` にビルド済み HTML のパスを指定すると、MCP サーバーを再起動せずにビューを開き直すだけで最新ビルドを反映できます。
 
 ---
 

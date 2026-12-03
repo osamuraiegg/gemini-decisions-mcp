@@ -1,4 +1,4 @@
-"""Unit tests for API key resolution and MCP server tool registration."""
+"""Unit tests for API key resolution, MCP server tools, and MCP App resources."""
 
 from __future__ import annotations
 
@@ -11,6 +11,19 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from gemini_decisions_mcp.client import DecisionsClient, resolve_api_key
 from gemini_decisions_mcp.server import create_server
+from gemini_decisions_mcp.ui_loader import APP_MIME_TYPE, APP_URI
+
+APP_ONLY_TOOLS = {
+    "app_list_runs",
+    "app_get_run",
+    "app_delete_run",
+    "app_clear_runs",
+    "app_rerun_decision",
+    "app_run_ensemble",
+    "app_list_presets",
+    "app_save_preset",
+    "app_delete_preset",
+}
 
 
 def test_resolve_api_key_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -42,10 +55,13 @@ def test_resolve_api_key_missing_raises(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_server_tool_registration_and_alias_toggle() -> None:
-    server_all = create_server(default_api_key="dummy-key", include_legacy_aliases=True)
-    tools_all = {tool.name for tool in await server_all.list_tools()}
-    assert tools_all == {
+async def test_server_tool_registration_meta_and_resources(tmp_path: Path) -> None:
+    server_all = create_server(
+        default_api_key="dummy-key", include_legacy_aliases=True, data_dir=tmp_path
+    )
+    tools_list = await server_all.list_tools()
+    tools_by_name = {tool.name: tool for tool in tools_list}
+    assert set(tools_by_name.keys()) == {
         "decision_noul",
         "decision_choice",
         "decision_score",
@@ -54,20 +70,47 @@ async def test_server_tool_registration_and_alias_toggle() -> None:
         "jev_choice",
         "jev_score",
         "jev_evaluate",
+        "open_decisions_board",
+        *APP_ONLY_TOOLS,
     }
 
-    server_modern = create_server(default_api_key="dummy-key", include_legacy_aliases=False)
+    # Verify MCP App UI metadata
+    assert tools_by_name["decision_noul"].meta == {"ui": {"resourceUri": APP_URI}}
+    assert tools_by_name["decision_evaluate"].meta == {"ui": {"resourceUri": APP_URI}}
+    board_meta = tools_by_name["open_decisions_board"].meta
+    assert board_meta is not None
+    assert board_meta["ui"]["resourceUri"] == APP_URI
+    entrypoints = board_meta["com.google.antigravity/ui"]["entrypoints"]
+    assert {e["type"] for e in entrypoints} == {"aux_pane", "global"}
+
+    for app_tool in APP_ONLY_TOOLS:
+        assert tools_by_name[app_tool].meta == {"ui": {"visibility": ["app"]}}
+
+    # Verify UI resource
+    resources = await server_all.list_resources()
+    assert any(str(r.uri) == APP_URI and r.mime_type == APP_MIME_TYPE for r in resources)
+    read_res = await server_all.read_resource(APP_URI)
+    assert len(read_res) == 1
+    assert read_res[0].mime_type == APP_MIME_TYPE
+    assert "<html" in str(read_res[0].content).lower()
+
+    # Legacy alias toggle
+    server_modern = create_server(
+        default_api_key="dummy-key", include_legacy_aliases=False, data_dir=tmp_path
+    )
     tools_modern = {tool.name for tool in await server_modern.list_tools()}
     assert tools_modern == {
         "decision_noul",
         "decision_choice",
         "decision_score",
         "decision_evaluate",
+        "open_decisions_board",
+        *APP_ONLY_TOOLS,
     }
 
 
 @pytest.mark.asyncio
-async def test_server_tool_execution_with_mocked_client() -> None:
+async def test_server_tool_execution_and_app_tools(tmp_path: Path) -> None:
     mock_response = SimpleNamespace(
         answers={
             "noul": SimpleNamespace(probability=0.92, confidence=0.92),
@@ -86,13 +129,24 @@ async def test_server_tool_execution_with_mocked_client() -> None:
         usage=SimpleNamespace(input_tokens=128),
     )
 
-    with patch.object(DecisionsClient, "create_decision", new=AsyncMock(return_value=mock_response)):
-        server = create_server(default_api_key="dummy-key")
+    with patch.object(
+        DecisionsClient, "create_decision", new=AsyncMock(return_value=mock_response)
+    ):
+        server = create_server(default_api_key="dummy-key", data_dir=tmp_path)
+
+        # Empty-arg entrypoint launch works before any runs exist
+        empty_board = await server.call_tool("open_decisions_board", {})
+        assert not empty_board.is_error
+        assert empty_board.structured_content["view"] == "board"
+        assert empty_board.structured_content["active_run"] is None
+        assert len(empty_board.structured_content["presets"]) >= 4
+
         noul_res = await server.call_tool(
             "decision_noul",
             {
                 "state": "def ok(): return True",
                 "instructions": "Is this valid Python?",
+                "criteria": {"true": "Valid Python", "false": "Syntax error"},
             },
         )
         assert not noul_res.is_error
@@ -103,14 +157,30 @@ async def test_server_tool_execution_with_mocked_client() -> None:
         assert isinstance(payload["latency_ms"], float)
         assert payload["latency_ms"] >= 0.0
         assert payload["model"] == "gemini-decision-1"
+        assert payload["view"] == "inline"
+        assert payload["run_id"]
+        # Verify shorthand true/false keys were normalized to API-required *_description keys
+        first_call_questions = DecisionsClient.create_decision.await_args_list[0].kwargs["questions"]
+        assert first_call_questions["noul"]["criteria"] == {
+            "true_description": "Valid Python",
+            "false_description": "Syntax error",
+        }
 
         eval_res = await server.call_tool(
             "jev_evaluate",
             {
                 "state": "db timeout",
                 "questions": {
-                    "q_choice": {"type": "choice", "instructions": "Pick", "criteria": {"database": "db", "network": "net"}},
-                    "q_score": {"type": "score", "instructions": "Rate", "criteria": ["Low", "Med", "High"]},
+                    "q_choice": {
+                        "type": "choice",
+                        "instructions": "Pick",
+                        "criteria": {"database": "db", "network": "net"},
+                    },
+                    "q_score": {
+                        "type": "score",
+                        "instructions": "Rate",
+                        "criteria": ["Low", "Med", "High"],
+                    },
                 },
             },
         )
@@ -119,6 +189,38 @@ async def test_server_tool_execution_with_mocked_client() -> None:
         assert eval_payload["answers"]["q_choice"]["choice"] == "database"
         assert eval_payload["answers"]["q_score"]["score"] == 1.75
         assert eval_payload["latency_ms"] >= 0.0
+
+        # App-only ensemble run + history listing
+        ens_res = await server.call_tool(
+            "app_run_ensemble",
+            {
+                "state": "def ok(): return True",
+                "questions": {"noul": {"type": "noul", "instructions": "Valid?"}},
+                "runs": 3,
+            },
+        )
+        assert not ens_res.is_error
+        ens_run = ens_res.structured_content["run"]
+        assert ens_run["kind"] == "ensemble"
+        assert ens_run["answers"]["noul"]["yes_votes"] == 3
+        assert ens_run["answers"]["noul"]["mean_probability"] == 0.92
+
+        board_after = await server.call_tool("open_decisions_board", {})
+        assert board_after.structured_content["stats"]["total_runs"] == 3
+        assert board_after.structured_content["active_run"]["id"] == ens_run["id"]
+
+        # App-only preset save & delete
+        saved_preset = await server.call_tool(
+            "app_save_preset",
+            {
+                "name": "Temp Check",
+                "kind": "noul",
+                "questions": {"q": {"type": "noul", "instructions": "Check?"}},
+            },
+        )
+        pid = saved_preset.structured_content["preset"]["id"]
+        del_preset = await server.call_tool("app_delete_preset", {"preset_id": pid})
+        assert del_preset.structured_content["deleted"] is True
 
 
 def test_decisions_client_caches_client_per_api_key() -> None:

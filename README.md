@@ -107,8 +107,20 @@ Both primary (`decision_*`) and backward-compatible (`jev_*`) tool names are reg
 | **`decision_choice`** / `jev_choice` | Multi-choice (2–255) | Selects best `choice`, `confidence`, full `probabilities` distribution, `latency_ms`, and `usage`. |
 | **`decision_score`** / `jev_score` | Ordered Rubric (2–255) | Returns weighted float `score`, `confidence`, `legend`, `probabilities`, `latency_ms`, and `usage`. |
 | **`decision_evaluate`** / `jev_evaluate` | Parallel Batch (up to 1,000) | Evaluates multiple typed questions over a shared multimodal `state` in one pass, returning `answers`, `latency_ms`, and `usage`. |
+| **`open_decisions_board`** | Interactive MCP App UI | Opens the Gemini Decisions Audit Board (`aux_pane` side pane) or full-page History & Experiment Workbench (`global` sidebar). All arguments optional. |
 
 All tools accept a file path, plain text, JSON dict, or mixed list of paths and strings in `state`.
+
+---
+
+## Interactive MCP App UI & Antigravity Plugin
+
+`gemini-decisions-mcp` ships a self-contained **MCP App** (`ui://gemini-decisions/app.html`, SEP-1865 + Antigravity extensions) backed by local SQLite persistence (`--data-dir` / `GEMINI_DECISIONS_DATA_DIR`):
+
+- **Inline Cards**: `decision_noul`, `decision_choice`, `decision_score`, and `decision_evaluate` render calibrated gauges, probability distribution bars, interactive PASS/FAIL threshold sliders, referenced file jump chips, and Stage 2 handoff buttons directly inside chat.
+- **Side Pane (`aux_pane`)**: Open **Decisions Board** from the `+` menu or via `open_decisions_board` to inspect parallel audit results, filter/sort FAIL items, run What-if re-evaluations with delta comparison, and send selected items to Stage 2 review.
+- **Sidebar Full Page (`global`)**: Open **Gemini Decisions** from the left sidebar for searchable run history, aggregate token/latency metrics, TSV/JSON/Markdown export, Playground & N-run Ensemble variance testing, and reusable presets.
+- **Antigravity Plugin Bundle (`plugin/`)**: Symlink `plugin/` into `~/.gemini/config/plugins/gemini-decisions` (`ln -s /path/to/gemini-decisions-mcp/plugin ~/.gemini/config/plugins/gemini-decisions`) — or copy `plugin/` and set `GEMINI_DECISIONS_REPO` in its `mcp_config.json` (or install globally via `uv tool install .`) — to manage the MCP server (`gemini-decisions_decisions`), MCP App UI, `system-one-decision` skill, and System One rules as a single toggleable unit.
 
 ---
 
@@ -259,9 +271,15 @@ To isolate local/network overhead from Google's backend processing, 10 consecuti
 ## Development & Testing
 
 ```bash
+# Build single-file MCP App UI -> src/gemini_decisions_mcp/assets/app.html
+cd ui && npm install && npm run build && cd ..
+
+# Run Python unit tests & linter
 uv run --extra dev pytest -v
 uv run --extra dev ruff check src tests examples
 ```
+
+For fast UI iteration without restarting the MCP server, set `GEMINI_DECISIONS_APP_HTML=/path/to/src/gemini_decisions_mcp/assets/app.html` so reopening the view loads fresh builds immediately.
 
 ---
 

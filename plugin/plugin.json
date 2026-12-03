@@ -1,0 +1,15 @@
+{
+  "name": "gemini-decisions",
+  "displayName": "Gemini Decisions",
+  "description": "System One calibrated decision engine powered by Google Gemini Decisions API (gemini-decision-1) with an interactive MCP App UI (inline cards, side-pane 2-stage audit board, and full-page history/experiment workbench).",
+  "version": "0.2.0",
+  "logo": "assets/logo.svg",
+  "author": "osamuraiegg",
+  "homepage": "https://github.com/osamuraiegg/gemini-decisions-mcp",
+  "repository": "https://github.com/osamuraiegg/gemini-decisions-mcp",
+  "suggestedPrompts": [
+    "Open the Decisions Board and review recent System One evaluations",
+    "Run a 2-stage specification vs implementation audit using decision_evaluate",
+    "Evaluate the regression risk of my pending changes with decision_noul"
+  ]
+}

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gemini-decisions-mcp"
-version = "0.1.0"
-description = "MCP server and System One toolkit for Google Gemini Decisions API (gemini-decision-1) with strict multimodal MIME handling."
+version = "0.2.0"
+description = "MCP server, interactive MCP App UI, and System One plugin toolkit for Google Gemini Decisions API (gemini-decision-1) with strict multimodal MIME handling."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -59,6 +59,7 @@ ModelSpec = "https://aistudio.google.com/docs/models/gemini-decision-1"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gemini_decisions_mcp"]
+artifacts = ["src/gemini_decisions_mcp/assets/app.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,550 @@
+"""Lightweight SQLite persistence for Gemini Decisions history and presets."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+MAX_PREVIEW_CHARS = 4096
+
+BUILTIN_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "builtin-action-safety-gate",
+        "name": "Action Safety Gate",
+        "description": "Pre-flight binary risk check before destructive commands, migrations, or refactors.",
+        "kind": "noul",
+        "default_state": "git reset --hard origin/main && rm -rf ./build",
+        "questions": {
+            "high_risk": {
+                "type": "noul",
+                "instructions": "Does this proposed action pose a high risk of irreversible data loss or breaking production?",
+                "criteria": {
+                    "true_description": "Destructive, irreversible, or unguarded change affecting live state or uncommitted work.",
+                    "false_description": "Safe, reversible, or scoped to disposable artifacts.",
+                },
+            }
+        },
+    },
+    {
+        "id": "builtin-spec-vs-impl-audit",
+        "name": "2-Stage Spec vs Impl Audit",
+        "description": "Parallel checklist comparing specifications against implementation (constants, APIs, transitions, errors, boundaries).",
+        "kind": "evaluate",
+        "default_state": "Paste specification and implementation excerpts or file paths here.",
+        "questions": {
+            "constants_match": {
+                "type": "noul",
+                "instructions": "Do all constants, thresholds, and default values in the implementation match the specification?",
+                "criteria": {
+                    "true_description": "All numeric values, names, and defaults align exactly.",
+                    "false_description": "One or more constants or defaults diverge or are missing.",
+                },
+            },
+            "api_coverage": {
+                "type": "noul",
+                "instructions": "Are all required endpoints, parameters, and return fields defined in the specification implemented?",
+                "criteria": {
+                    "true_description": "All specified interfaces and parameters are covered.",
+                    "false_description": "Required endpoints, fields, or behaviors are missing.",
+                },
+            },
+            "state_transitions": {
+                "type": "noul",
+                "instructions": "Are all state transitions and guards handled according to the specification?",
+                "criteria": {
+                    "true_description": "State transitions and invalid-transition guards match the spec.",
+                    "false_description": "Transitions are missing, reversed, or unguarded.",
+                },
+            },
+            "error_handling": {
+                "type": "noul",
+                "instructions": "Does exception and error handling cover the failure modes described in the specification?",
+                "criteria": {
+                    "true_description": "Failure cases return expected errors without silent fallback.",
+                    "false_description": "Errors are swallowed, misclassified, or unhandled.",
+                },
+            },
+            "overall_alignment": {
+                "type": "score",
+                "instructions": "Rate overall alignment between the specification and implementation.",
+                "criteria": [
+                    "Major discrepancies or missing core requirements",
+                    "Notable gaps requiring fixes before merge",
+                    "Mostly aligned with minor edge-case differences",
+                    "Fully aligned with the specification",
+                ],
+            },
+        },
+    },
+    {
+        "id": "builtin-issue-triage",
+        "name": "Issue Triage Router",
+        "description": "Classify an incoming bug report, log snippet, or task into the primary engineering domain.",
+        "kind": "choice",
+        "default_state": "ERROR 504 Gateway Timeout on POST /api/orders after connection pool exhaustion",
+        "questions": {
+            "domain": {
+                "type": "choice",
+                "instructions": "Select the primary engineering domain responsible for this issue.",
+                "criteria": {
+                    "frontend": "UI rendering, browser state, CSS, or client-side interaction.",
+                    "backend": "Application API logic, business rules, or service handlers.",
+                    "database": "SQL queries, schema, indexes, deadlocks, or connection pools.",
+                    "infra": "Networking, deployment, containers, proxies, or cloud config.",
+                    "security": "Authentication, authorization, secrets, or vulnerabilities.",
+                    "docs": "Documentation, specs, or developer guides.",
+                },
+            }
+        },
+    },
+    {
+        "id": "builtin-code-quality-rubric",
+        "name": "Code Quality Rubric",
+        "description": "Score a code snippet or diff across a 4-level ordered engineering rubric.",
+        "kind": "score",
+        "default_state": "def divide(a, b):\n    return a / b",
+        "questions": {
+            "quality": {
+                "type": "score",
+                "instructions": "Rate the production readiness, clarity, and safety of this code.",
+                "criteria": [
+                    "Critical defects, security risks, or unhandled crash paths",
+                    "Needs refactoring; missing validation or unclear structure",
+                    "Solid and readable with minor edge cases to tighten",
+                    "Clean, well-guarded, idiomatic, and production ready",
+                ],
+            }
+        },
+    },
+]
+
+
+def _is_placeholder(value: str | None) -> bool:
+    if not value:
+        return True
+    stripped = value.strip()
+    if not stripped:
+        return True
+    return (stripped.startswith("${") and stripped.endswith("}")) or stripped.startswith("$")
+
+
+def resolve_data_dir(data_dir: str | Path | None = None) -> Path:
+    """Resolve persistent storage directory for history and presets."""
+    if data_dir is not None:
+        raw = str(data_dir)
+        if not _is_placeholder(raw):
+            return Path(raw).expanduser().resolve()
+
+    env_dir = os.environ.get("GEMINI_DECISIONS_DATA_DIR")
+    if env_dir and not _is_placeholder(env_dir):
+        return Path(env_dir).expanduser().resolve()
+
+    return (Path.home() / ".local" / "share" / "gemini-decisions-mcp").resolve()
+
+
+def _safe_existing_file(candidate: str | Path) -> Path | None:
+    try:
+        text = str(candidate).strip()
+        if not text or "\n" in text or len(text) > 1024:
+            return None
+        path = Path(text).expanduser()
+        if path.exists() and path.is_file():
+            return path.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def extract_state_metadata(
+    state: Any, max_preview_chars: int = MAX_PREVIEW_CHARS
+) -> tuple[str, list[str]]:
+    """Extract a safe bounded text preview and referenced existing file paths from state.
+
+    Never stores raw binary or base64 payloads in the preview.
+    """
+    parts: list[str] = []
+    file_paths: list[str] = []
+    seen_paths: set[str] = set()
+
+    def _add_path(p: Path) -> None:
+        resolved = str(p)
+        if resolved not in seen_paths:
+            seen_paths.add(resolved)
+            file_paths.append(resolved)
+
+    def _visit(item: Any) -> None:
+        if isinstance(item, (str, Path)):
+            existing = _safe_existing_file(item)
+            if existing is not None:
+                _add_path(existing)
+                parts.append(f"[file: {existing}]")
+            else:
+                parts.append(str(item))
+            return
+
+        if isinstance(item, list):
+            for elem in item:
+                _visit(elem)
+            return
+
+        if isinstance(item, dict):
+            item_type = item.get("type")
+            if item_type in {"document", "image", "audio", "video"}:
+                data = item.get("data")
+                mime = item.get("mime_type", "unknown")
+                if isinstance(data, (str, Path)):
+                    existing = _safe_existing_file(data)
+                    if existing is not None:
+                        _add_path(existing)
+                        parts.append(f"[{item_type} ({mime}): {existing}]")
+                        return
+                parts.append(f"[{item_type} ({mime}): <inline binary omitted>]")
+                return
+            if item_type == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+                return
+            parts.append(json.dumps(item, ensure_ascii=False))
+            return
+
+        parts.append(str(item))
+
+    _visit(state)
+    combined = "\n".join(p for p in parts if p)
+    if len(combined) > max_preview_chars:
+        combined = combined[: max_preview_chars - 16].rstrip() + "\n... (truncated)"
+    return combined, file_paths
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class DecisionStore:
+    """SQLite-backed store for evaluation history and reusable question presets."""
+
+    def __init__(self, data_dir: str | Path | None = None) -> None:
+        self.data_dir = resolve_data_dir(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "history.db"
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    latency_ms REAL NOT NULL,
+                    input_tokens INTEGER NOT NULL,
+                    state_preview TEXT NOT NULL,
+                    file_paths_json TEXT NOT NULL,
+                    questions_json TEXT NOT NULL,
+                    answers_json TEXT NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    label TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC)"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_kind ON runs(kind)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS presets (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    questions_json TEXT NOT NULL,
+                    default_state TEXT NOT NULL,
+                    is_builtin INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            now = _utc_now_iso()
+            for preset in BUILTIN_PRESETS:
+                conn.execute(
+                    """
+                    INSERT INTO presets
+                        (id, name, description, kind, questions_json, default_state, is_builtin, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        questions_json = excluded.questions_json
+                    WHERE presets.is_builtin = 1
+                      AND (presets.questions_json LIKE '%"true":%' OR presets.questions_json LIKE '%"false":%')
+                    """,
+                    (
+                        preset["id"],
+                        preset["name"],
+                        preset["description"],
+                        preset["kind"],
+                        json.dumps(preset["questions"], ensure_ascii=False),
+                        preset["default_state"],
+                        now,
+                    ),
+                )
+
+    def _row_to_run(self, row: sqlite3.Row, include_details: bool = True) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "id": row["id"],
+            "created_at": row["created_at"],
+            "tool_name": row["tool_name"],
+            "kind": row["kind"],
+            "model": row["model"],
+            "latency_ms": float(row["latency_ms"]),
+            "input_tokens": int(row["input_tokens"]),
+            "state_preview": row["state_preview"],
+            "file_paths": json.loads(row["file_paths_json"]),
+            "summary_text": row["summary_text"],
+            "label": row["label"],
+        }
+        if include_details:
+            item["questions"] = json.loads(row["questions_json"])
+            item["answers"] = json.loads(row["answers_json"])
+        else:
+            questions = json.loads(row["questions_json"])
+            item["question_count"] = len(questions) if isinstance(questions, dict) else 0
+        return item
+
+    def _row_to_preset(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"],
+            "kind": row["kind"],
+            "questions": json.loads(row["questions_json"]),
+            "default_state": row["default_state"],
+            "is_builtin": bool(row["is_builtin"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def save_run(
+        self,
+        *,
+        tool_name: str,
+        kind: str,
+        model: str,
+        latency_ms: float,
+        input_tokens: int,
+        state: Any,
+        questions: dict[str, Any],
+        answers: dict[str, Any],
+        summary_text: str,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist an evaluation run and return its stored record."""
+        run_id = uuid.uuid4().hex[:12]
+        created_at = _utc_now_iso()
+        state_preview, file_paths = extract_state_metadata(state)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    id, created_at, tool_name, kind, model, latency_ms, input_tokens,
+                    state_preview, file_paths_json, questions_json, answers_json,
+                    summary_text, label
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    created_at,
+                    tool_name,
+                    kind,
+                    model,
+                    float(latency_ms),
+                    int(input_tokens),
+                    state_preview,
+                    json.dumps(file_paths, ensure_ascii=False),
+                    json.dumps(questions, ensure_ascii=False),
+                    json.dumps(answers, ensure_ascii=False),
+                    summary_text,
+                    label,
+                ),
+            )
+
+        return {
+            "id": run_id,
+            "created_at": created_at,
+            "tool_name": tool_name,
+            "kind": kind,
+            "model": model,
+            "latency_ms": float(latency_ms),
+            "input_tokens": int(input_tokens),
+            "state_preview": state_preview,
+            "file_paths": file_paths,
+            "questions": questions,
+            "answers": answers,
+            "summary_text": summary_text,
+            "label": label,
+        }
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            return self._row_to_run(row, include_details=True) if row else None
+
+    def get_latest_run(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            return self._row_to_run(row, include_details=True) if row else None
+
+    def list_runs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        kind: str | None = None,
+        search: str | None = None,
+        include_details: bool = False,
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if kind and kind != "all":
+            where_clauses.append("kind = ?")
+            params.append(kind)
+        if search and search.strip():
+            needle = f"%{search.strip()}%"
+            where_clauses.append(
+                "(summary_text LIKE ? OR state_preview LIKE ? OR questions_json LIKE ? "
+                "OR tool_name LIKE ? OR COALESCE(label, '') LIKE ?)"
+            )
+            params.extend([needle, needle, needle, needle, needle])
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+        with self._connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM runs {where_sql}", params
+            ).fetchone()
+            total = int(total_row["cnt"]) if total_row else 0
+
+            rows = conn.execute(
+                f"SELECT * FROM runs {where_sql} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                [*params, safe_limit, safe_offset],
+            ).fetchall()
+
+            stats_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_runs,
+                    COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                FROM runs
+                """
+            ).fetchone()
+            kind_rows = conn.execute(
+                "SELECT kind, COUNT(*) AS cnt FROM runs GROUP BY kind"
+            ).fetchall()
+
+        by_kind = {str(r["kind"]): int(r["cnt"]) for r in kind_rows}
+        stats = {
+            "total_runs": int(stats_row["total_runs"]) if stats_row else 0,
+            "total_input_tokens": int(stats_row["total_input_tokens"]) if stats_row else 0,
+            "avg_latency_ms": round(float(stats_row["avg_latency_ms"]), 1) if stats_row else 0.0,
+            "by_kind": by_kind,
+        }
+
+        return {
+            "runs": [self._row_to_run(r, include_details=include_details) for r in rows],
+            "total": total,
+            "stats": stats,
+        }
+
+    def delete_run(self, run_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            return cur.rowcount > 0
+
+    def clear_runs(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM runs")
+            return cur.rowcount
+
+    def list_presets(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM presets ORDER BY is_builtin DESC, updated_at DESC"
+            ).fetchall()
+            return [self._row_to_preset(r) for r in rows]
+
+    def save_preset(
+        self,
+        *,
+        name: str,
+        kind: str,
+        questions: dict[str, Any],
+        description: str = "",
+        default_state: str = "",
+        preset_id: str | None = None,
+    ) -> dict[str, Any]:
+        pid = preset_id.strip() if preset_id and preset_id.strip() else f"user-{uuid.uuid4().hex[:10]}"
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT is_builtin FROM presets WHERE id = ?", (pid,)
+            ).fetchone()
+            is_builtin = int(existing["is_builtin"]) if existing else 0
+            conn.execute(
+                """
+                INSERT INTO presets (id, name, description, kind, questions_json, default_state, is_builtin, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    description = excluded.description,
+                    kind = excluded.kind,
+                    questions_json = excluded.questions_json,
+                    default_state = excluded.default_state,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    pid,
+                    name.strip() or "Untitled Preset",
+                    description.strip(),
+                    kind,
+                    json.dumps(questions, ensure_ascii=False),
+                    default_state,
+                    is_builtin,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM presets WHERE id = ?", (pid,)).fetchone()
+            assert row is not None
+            return self._row_to_preset(row)
+
+    def delete_preset(self, preset_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM presets WHERE id = ? AND is_builtin = 0", (preset_id,)
+            )
+            return cur.rowcount > 0

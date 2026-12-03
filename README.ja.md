@@ -134,6 +134,22 @@ flowchart TD
 - **チャット内インラインカード**: `decision_noul` / `decision_choice` / `decision_score` / `decision_evaluate` の結果を、確率ゲージ・分布バー・PASS/FAIL しきい値スライダー・参照ファイルジャンプ（`toggle-aux-pane`）・Stage 2 送信ボタン付きで可視化。
 - **サイドペイン（`aux_pane`）**: `+` メニューまたは `open_decisions_board` から **Decisions Board** を開き、並列監査結果の絞り込み・ソート、What-if 再評価（元結果との差分 $\Delta$ 表示）、選択項目の Stage 2 レビュー送信が可能。
 - **サイドバー全画面（`global`）**: 左サイドバーの **Gemini Decisions** から、履歴検索・累計トークン/レイテンシ分析・TSV/JSON/Markdown エクスポート・Playground & アンサンブル検証・再利用プリセット管理が可能。
+
+### スクリーンショット（Antigravity MCP App）
+
+<p align="center">
+  <img src="./docs/images/decision_evaluate.png" width="660" alt="チャット内 2段階並列監査カード (decision_evaluate)" /><br/>
+  <sub><b>チャット内 並列監査カード（<code>decision_evaluate</code>）</b> — しきい値スライダー・参照ファイルジャンプ・Stage 2 送信に対応。<i>（各画像はクリックで拡大表示できます）</i></sub>
+</p>
+
+| チャット内 リスクゲート（`decision_noul`） | チャット内 多肢分類（`decision_choice`） |
+| :---: | :---: |
+| <img src="./docs/images/decision_noul.png" width="420" alt="チャット内 リスクゲートカード (decision_noul)" /> | <img src="./docs/images/decision_choice.png" width="420" alt="チャット内 多肢分類カード (decision_choice)" /> |
+
+| ワークベンチ：Playground & アンサンブル検証 | ワークベンチ：履歴・分析（出力トークン 0） |
+| :---: | :---: |
+| <img src="./docs/images/shot3.png" width="420" alt="ワークベンチ Playground とアンサンブル統計" /> | <img src="./docs/images/shot4.png" width="420" alt="ワークベンチ 履歴一覧とトークン・レイテンシ分析" /> |
+
 - **同梱プラグインコンポーネント**:
 
 | パス | 役割 |

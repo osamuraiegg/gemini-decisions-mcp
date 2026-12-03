@@ -134,6 +134,22 @@ This repository is structured directly as an **Antigravity Plugin** (`plugin.jso
 - **Inline Cards**: `decision_noul`, `decision_choice`, `decision_score`, and `decision_evaluate` render calibrated gauges, probability distribution bars, interactive PASS/FAIL threshold sliders, referenced file jump chips (`toggle-aux-pane`), and Stage 2 handoff buttons directly inside chat.
 - **Side Pane (`aux_pane`)**: Open **Decisions Board** from the `+` menu or via `open_decisions_board` to inspect parallel audit results, filter/sort FAIL items, run What-if re-evaluations with delta ($\Delta$) comparison, and send selected items to Stage 2 review.
 - **Sidebar Full Page (`global`)**: Open **Gemini Decisions** from the left sidebar for searchable run history, aggregate token/latency metrics, TSV/JSON/Markdown export, Playground & N-run Ensemble variance testing, and reusable presets.
+
+### Screenshots (Antigravity MCP App)
+
+<p align="center">
+  <img src="./docs/images/decision_evaluate.png" width="660" alt="Inline 2-stage parallel audit card (decision_evaluate)" /><br/>
+  <sub><b>Inline Parallel Audit Card (<code>decision_evaluate</code>)</b> — Live PASS/FAIL thresholds, referenced file jump chips, and Stage 2 handoff. <i>(Click any image to view full size)</i></sub>
+</p>
+
+| Inline Binary Risk Gate (`decision_noul`) | Inline Multi-Choice Triage (`decision_choice`) |
+| :---: | :---: |
+| <img src="./docs/images/decision_noul.png" width="420" alt="Inline binary risk gate card (decision_noul)" /> | <img src="./docs/images/decision_choice.png" width="420" alt="Inline multi-choice triage card (decision_choice)" /> |
+
+| Full-Page Workbench: Playground & Ensemble | Full-Page Workbench: History & Analytics |
+| :---: | :---: |
+| <img src="./docs/images/shot3.png" width="420" alt="Workbench Playground and N-run Ensemble statistics" /> | <img src="./docs/images/shot4.png" width="420" alt="Workbench History and zero-output-token analytics" /> |
+
 - **Bundled Plugin Components**:
 
 | Path | Role |

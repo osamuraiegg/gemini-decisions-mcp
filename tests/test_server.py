@@ -37,9 +37,10 @@ def test_resolve_api_key_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert resolve_api_key(default_key="from-default") == "from-default"
     assert resolve_api_key() == "from-dotenv"
 
-    # Unexpanded placeholder (e.g. from mcp_config.json "${GEMINI_API_KEY}") must fall back to .env
-    monkeypatch.setenv("GEMINI_API_KEY", "${GEMINI_API_KEY}")
-    assert resolve_api_key() == "from-dotenv"
+    # Unexpanded placeholder or dotenv keyword must fall back to .env
+    for placeholder in ("${GEMINI_API_KEY}", "dotenv", "env", "use-dotenv", ".env"):
+        monkeypatch.setenv("GEMINI_API_KEY", placeholder)
+        assert resolve_api_key() == "from-dotenv"
 
 
 def test_resolve_api_key_missing_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

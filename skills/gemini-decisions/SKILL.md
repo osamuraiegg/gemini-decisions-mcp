@@ -1,9 +1,9 @@
 ---
-name: system-one-decision
+name: gemini-decisions
 description: Use this skill whenever making fast, objective, calibrated decisions, categorizations, risk evaluations, or probability estimates using the Google Gemini Decisions API (gemini-decision-1, gemini-decisions MCP). Applicable for task triaging, domain routing, pre-flight action risk checks, specification audits, Excel/data checks, and 2-stage hybrid specification reviews.
 ---
 
-# System One Decision (Google Gemini Decisions API / gemini-decision-1)
+# Gemini Decisions (Google Gemini Decisions API / gemini-decision-1)
 
 This skill guides the agent in leveraging the **Google Gemini Decisions API (`gemini-decision-1`)** via the `gemini-decisions` MCP server to perform high-speed, calibrated, zero-output-token judgments.
 

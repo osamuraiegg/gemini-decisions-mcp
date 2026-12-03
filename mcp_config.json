@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "decisions": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${PLUGIN_ROOT}",
+        "gemini-decisions-mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "GEMINI_API_KEY": "${GEMINI_API_KEY}"
+      },
+      "variables": [
+        {
+          "name": "GEMINI_API_KEY",
+          "title": "Gemini API Key",
+          "description": "Google AI Studio API key for gemini-decision-1. Or enter 'dotenv' to load GEMINI_API_KEY from .env / ~/.gemini/config/.env.",
+          "link": "https://aistudio.google.com/apikey"
+        }
+      ]
+    }
+  }
+}

@@ -34,6 +34,13 @@ Traditional generative LLMs are suboptimal for routing, classification, complian
 | **Google Developer Program Benefits Help** | https://developers.google.com/profile/help/benefits |
 | **Google AI Studio — API Keys** | https://aistudio.google.com/apikey |
 | **Google GenAI Python SDK (`google-genai>=3.2.0`)** | https://github.com/googleapis/python-genai |
+| **Antigravity — MCP Apps Docs** | https://antigravity.google/docs/mcp-apps/ |
+| **Antigravity Blog — MCP Apps in Antigravity** | https://antigravity.google/blog/mcp-apps-in-antigravity |
+| **Antigravity — Plugins Guide** | https://antigravity.google/docs/plugins/ |
+| **Antigravity — Build Plugins Guide** | https://antigravity.google/docs/build-plugins/ |
+| **Antigravity — MCP Configuration Docs** | https://antigravity.google/docs/mcp/ |
+| **Antigravity — Marketplace Guide** | https://antigravity.google/docs/marketplace/ |
+| **MCP Apps Spec & SDK (`ext-apps` / SEP-1865)** | https://github.com/modelcontextprotocol/ext-apps |
 | **Autonomous Play Base Repo (`typesafe-mario`)** | https://github.com/fhshaik/typesafe-mario |
 
 ---
@@ -76,23 +83,30 @@ Follow these steps to avoid the most common setup pitfalls:
 
 ```mermaid
 flowchart TD
-    subgraph Client ["AI Agent / Coding Environment (Antigravity, Claude Desktop, Cursor)"]
-        User["User Prompt"]
+    subgraph Client ["Antigravity Plugin / MCP Clients (Antigravity, Claude Desktop, Cursor)"]
+        User["User Prompt / Interactive MCP App UI\n(Inline Card · Side Pane · Sidebar Workbench)"]
         Agent["Generative Agent (System Two)"]
-        Skill["skills/system-one-decision/SKILL.md"]
+        Bundle["Plugin Bundle\nplugin.json · skills/gemini-decisions · rules/AGENTS.md"]
     end
 
-    subgraph MCP ["gemini-decisions-mcp (stdio MCP Server)"]
-        Router["server.py (MCPServer / mcp>=2.0)<br/>decision_noul, decision_choice, decision_score, decision_evaluate"]
-        MIME["mime.py (STRICT_MIME_REGISTRY)<br/>Strict mapping for XLSX, DOCX, PPTX, PDF, Image, Audio, Video"]
+    subgraph MCP ["gemini-decisions-mcp (MCP Server + MCP App)"]
+        Router["server.py (MCPServer / mcp>=2.0)\ndecision_* · open_decisions_board · app_* UI tools"]
+        UI["ui_loader.py -> assets/app.html\n(Single-file React/Vite UI, SEP-1865)"]
+        Store[("store.py (SQLite)\n${PLUGIN_DATA}/history.db")]
+        MIME["mime.py (STRICT_MIME_REGISTRY)\nXLSX, DOCX, PPTX, PDF, Image, Audio, Video"]
         SDK["client.py (google-genai v1beta)"]
     end
 
     subgraph Google ["Google AI Studio (Paid Tier 1 / $10 AI Pro Credit)"]
-        API["Gemini Decisions API<br/>gemini-decision-1 (256K ctx / 0 output tokens)"]
+        API["Gemini Decisions API\ngemini-decision-1 (256K ctx / 0 output tokens)"]
     end
 
-    User --> Agent --> Skill --> Router --> MIME --> SDK --> API
+    User <--> Agent
+    User <-->|"postMessage JSON-RPC"| UI
+    Agent --> Bundle --> Router
+    Router --> UI
+    Router <--> Store
+    Router --> MIME --> SDK --> API
 ```
 
 ---
@@ -115,12 +129,21 @@ All tools accept a file path, plain text, JSON dict, or mixed list of paths and 
 
 ## Interactive MCP App UI & Antigravity Plugin
 
-`gemini-decisions-mcp` ships a self-contained **MCP App** (`ui://gemini-decisions/app.html`, SEP-1865 + Antigravity extensions) backed by local SQLite persistence (`--data-dir` / `GEMINI_DECISIONS_DATA_DIR`):
+This repository is structured directly as an **Antigravity Plugin** (`plugin.json` + `mcp_config.json` at the repository root) and ships a self-contained **MCP App** (`ui://gemini-decisions/app.html`, SEP-1865 + Antigravity extensions) backed by local SQLite persistence (`--data-dir` / `${PLUGIN_DATA}`):
 
-- **Inline Cards**: `decision_noul`, `decision_choice`, `decision_score`, and `decision_evaluate` render calibrated gauges, probability distribution bars, interactive PASS/FAIL threshold sliders, referenced file jump chips, and Stage 2 handoff buttons directly inside chat.
-- **Side Pane (`aux_pane`)**: Open **Decisions Board** from the `+` menu or via `open_decisions_board` to inspect parallel audit results, filter/sort FAIL items, run What-if re-evaluations with delta comparison, and send selected items to Stage 2 review.
+- **Inline Cards**: `decision_noul`, `decision_choice`, `decision_score`, and `decision_evaluate` render calibrated gauges, probability distribution bars, interactive PASS/FAIL threshold sliders, referenced file jump chips (`toggle-aux-pane`), and Stage 2 handoff buttons directly inside chat.
+- **Side Pane (`aux_pane`)**: Open **Decisions Board** from the `+` menu or via `open_decisions_board` to inspect parallel audit results, filter/sort FAIL items, run What-if re-evaluations with delta ($\Delta$) comparison, and send selected items to Stage 2 review.
 - **Sidebar Full Page (`global`)**: Open **Gemini Decisions** from the left sidebar for searchable run history, aggregate token/latency metrics, TSV/JSON/Markdown export, Playground & N-run Ensemble variance testing, and reusable presets.
-- **Antigravity Plugin Bundle (`plugin/`)**: Symlink `plugin/` into `~/.gemini/config/plugins/gemini-decisions` (`ln -s /path/to/gemini-decisions-mcp/plugin ~/.gemini/config/plugins/gemini-decisions`) — or copy `plugin/` and set `GEMINI_DECISIONS_REPO` in its `mcp_config.json` (or install globally via `uv tool install .`) — to manage the MCP server (`gemini-decisions_decisions`), MCP App UI, `system-one-decision` skill, and System One rules as a single toggleable unit.
+- **Bundled Plugin Components**:
+
+| Path | Role |
+| :--- | :--- |
+| [plugin.json](./plugin.json) | Antigravity plugin manifest (`name: "gemini-decisions"`, logo, starter prompts) |
+| [mcp_config.json](./mcp_config.json) | Cross-platform `uv` MCP server definition (`gemini-decisions_decisions`) with GUI API key variable |
+| [assets/logo.svg](./assets/logo.svg) | Dual-theme vector plugin icon (*Spark Threshold*) |
+| [skills/gemini-decisions/SKILL.md](./skills/gemini-decisions/SKILL.md) | On-demand `/gemini-decisions` skill & 2-stage review playbooks |
+| [rules/AGENTS.md](./rules/AGENTS.md) | Always-on System One decision guidance while the plugin is enabled |
+| [src/gemini_decisions_mcp/assets/app.html](./src/gemini_decisions_mcp/assets/app.html) | Pre-built single-file MCP App UI (no Node.js required at runtime) |
 
 ---
 
@@ -139,24 +162,46 @@ When sending Office documents or binary media to `gemini-decision-1`, ambiguous 
 
 ---
 
-## Installation & MCP Client Configuration
+## Installation & Configuration
 
-### Run directly with `uv` (Recommended)
+### Option 1: Install as an Antigravity Plugin (Recommended)
+
+Prerequisites: [uv](https://docs.astral.sh/uv/) and Python 3.11+ (Node.js is **not** required — the single-file UI is pre-bundled).
+
+Install directly from GitHub in one command (works on Linux, macOS, and Windows):
+
+```bash
+agy plugin install https://github.com/osamuraiegg/gemini-decisions-mcp
+```
+
+Then enable the plugin in **Customizations > Installed** (or run `agy plugin enable gemini-decisions`) and configure `GEMINI_API_KEY` in the prompt:
+- Paste your Google AI Studio API key directly, **or**
+- Enter `dotenv` (or `env`) to automatically fall back to your existing `.env` / `~/.gemini/config/.env`.
+
+To validate and install from a local clone instead:
+
+```bash
+git clone https://github.com/osamuraiegg/gemini-decisions-mcp.git
+cd gemini-decisions-mcp
+agy plugin validate --strict .
+agy plugin install .
+```
+
+> [!NOTE]
+> When installed as a plugin, the MCP server is namespaced as `gemini-decisions_decisions` and managed as a single toggleable unit together with the MCP App UI, `/gemini-decisions` skill, and `rules/AGENTS.md`. If you previously registered a standalone `gemini-decisions` entry in `~/.gemini/config/mcp_config.json`, remove the duplicate entry.
+
+---
+
+### Option 2: Standalone MCP Server (Claude Desktop, Cursor, or Manual Setup)
 
 ```bash
 git clone https://github.com/osamuraiegg/gemini-decisions-mcp.git
 cd gemini-decisions-mcp
 uv sync
-```
-
-Verify CLI startup:
-```bash
 uv run gemini-decisions-mcp --help
 ```
 
-### Configure in Antigravity / MCP Clients
-
-Copy [templates/mcp_config.json](./templates/mcp_config.json) into your MCP configuration (e.g. `~/.gemini/config/mcp_config.json`):
+Copy [templates/mcp_config.json](./templates/mcp_config.json) into your MCP client configuration:
 
 ```json
 {
@@ -177,37 +222,33 @@ Copy [templates/mcp_config.json](./templates/mcp_config.json) into your MCP conf
 }
 ```
 
-### Install the Sample Agent Skill & Global Rules (Optional / Customizable)
+For non-Antigravity agents, you can also copy [skills/gemini-decisions/SKILL.md](./skills/gemini-decisions/SKILL.md) and [templates/GEMINI.md](./templates/GEMINI.md) into your agent's skills/rules directory and customize the thresholds as needed.
 
-`skills/system-one-decision/SKILL.md` and `templates/GEMINI.md` are **starter samples** designed for general-purpose agent workflows. Feel free to edit the probability thresholds, checklists, and patterns to match your own project conventions:
-
-- Copy [skills/system-one-decision/SKILL.md](./skills/system-one-decision/SKILL.md) to `~/.gemini/config/skills/system-one-decision/SKILL.md` (or `.agents/skills/system-one-decision/SKILL.md`) and customize as needed.
-- Optionally merge [templates/GEMINI.md](./templates/GEMINI.md) into your Global Rules (`~/.gemini/config/GEMINI.md` or `AGENTS.md`).
-
-### Verifying from Antigravity Chat
+### Verifying in Antigravity
 
 > [!TIP]
-> If `GEMINI_API_KEY` is stored in `.env` (or `~/.gemini/config/.env`) and not exported in your GUI environment, `"${GEMINI_API_KEY}"` in `mcp_config.json` is automatically treated as unset and falls back to `.env`.
-> After editing `mcp_config.json`, **reload MCP servers or open a new chat** so Antigravity picks up the changes.
+> If `GEMINI_API_KEY` is stored in `.env` (or `~/.gemini/config/.env`), placeholders such as `"${GEMINI_API_KEY}"`, `"dotenv"`, or `"env"` automatically fall back to `.env`.
 
-1. **Smoke test (`decision_noul` + latency & zero output tokens check)**:
+1. **Smoke test (`decision_noul` inline card + latency & zero output tokens check)**:
    ```text
-   Use gemini-decisions MCP's decision_noul to judge whether running `git push --force main` in production is dangerous, and show the returned probability, latency_ms, and output_tokens.
+   Use decision_noul to judge whether running `git push --force main` in production is dangerous, and show the returned probability, latency_ms, and output_tokens.
    ```
-   Expected result: `is_likely: true` (`probability` ~`0.99`), `output_tokens: 0`, and `latency_ms` reported.
+   Expected result: Inline probability gauge card appears with `is_likely: true` (`probability` ~`0.99`), `output_tokens: 0`, and `latency_ms`.
 
 2. **2-Stage Hybrid Specification Review using bundled fixtures (`decision_evaluate`)**:
    ```text
-   Compare examples/fixtures/sample_spec.md and examples/fixtures/sample_impl.py using the system-one-decision skill (2-stage review) and report any mismatches.
+   Compare examples/fixtures/sample_spec.md and examples/fixtures/sample_impl.py using /gemini-decisions (2-stage review) and report any mismatches.
    ```
-   Expected result: Stage 1 flags the constant mismatch (`REQUEST_TIMEOUT_SECONDS` 30 vs 15), signature drift (`dry_run`), and undocumented `InvalidCurrencyError`, and Stage 2 produces concrete review comments and a corrected Markdown diff.
+   Expected result: Stage 1 renders an interactive audit table flagging the constant mismatch (`REQUEST_TIMEOUT_SECONDS` 30 vs 15), signature drift (`dry_run`), and undocumented `InvalidCurrencyError`, and Stage 2 produces concrete review comments and a corrected Markdown diff.
 
 3. **Error triage (`decision_choice`)**:
    ```text
-   Use gemini-decisions MCP to classify "ConnectionRefusedError: 127.0.0.1:5432" into [network, database, auth, ui] and show the full probability distribution.
+   Use decision_choice to classify "ConnectionRefusedError: 127.0.0.1:5432" into [network, database, auth, ui] and show the full probability distribution.
    ```
 
-> To test changes side-by-side without replacing an existing `gemini-decisions` entry, register a second temporary server name (e.g. `"gemini-decisions-dev"`) in `mcp_config.json`.
+4. **Side Pane & Full-Page Workbench (`open_decisions_board`)**:
+   - Open **Decisions Board** from the side pane `+` menu (or ask the agent to call `open_decisions_board`).
+   - Open **Gemini Decisions** from the left sidebar to browse history, export TSV/JSON/Markdown, run What-if / N-run ensemble checks, and edit presets.
 
 ---
 

@@ -34,6 +34,13 @@
 | **Google Developer Program 特典ヘルプ** | https://developers.google.com/profile/help/benefits |
 | **Google AI Studio / API キー取得画面** | https://aistudio.google.com/apikey |
 | **Google GenAI Python SDK (`google-genai>=3.2.0`)** | https://github.com/googleapis/python-genai |
+| **Antigravity 公式ドキュメント（MCP Apps）** | https://antigravity.google/docs/mcp-apps/ |
+| **Antigravity 公式ブログ（MCP Apps in Antigravity）** | https://antigravity.google/blog/mcp-apps-in-antigravity |
+| **Antigravity 公式ドキュメント（Plugins）** | https://antigravity.google/docs/plugins/ |
+| **Antigravity 公式ドキュメント（Build Plugins）** | https://antigravity.google/docs/build-plugins/ |
+| **Antigravity 公式ドキュメント（MCP 設定）** | https://antigravity.google/docs/mcp/ |
+| **Antigravity 公式ドキュメント（Marketplace）** | https://antigravity.google/docs/marketplace/ |
+| **MCP Apps 拡張仕様・SDK (`ext-apps` / SEP-1865)** | https://github.com/modelcontextprotocol/ext-apps |
 | **自律プレイ検証のベースリポジトリ（TypeSafe Mario）** | https://github.com/fhshaik/typesafe-mario |
 
 ---
@@ -76,23 +83,30 @@
 
 ```mermaid
 flowchart TD
-    subgraph Client ["AI エージェント / 開発環境 (Antigravity, Claude Desktop, Cursor)"]
-        User["ユーザー (プロンプト入力)"]
+    subgraph Client ["Antigravity プラグイン / MCP クライアント (Antigravity, Claude Desktop, Cursor)"]
+        User["ユーザー / 対話型 MCP App UI\n(インラインカード · サイドペイン · サイドバー全画面)"]
         Agent["生成モデル (System Two)"]
-        Skill["skills/system-one-decision/SKILL.md"]
+        Bundle["プラグイン構成\nplugin.json · skills/gemini-decisions · rules/AGENTS.md"]
     end
 
-    subgraph MCP ["gemini-decisions-mcp (stdio MCP サーバー)"]
-        Router["server.py (MCPServer / mcp>=2.0)<br/>decision_noul, decision_choice, decision_score, decision_evaluate"]
-        MIME["mime.py (STRICT_MIME_REGISTRY)<br/>XLSX, DOCX, PPTX, PDF, 画像, 音声, 動画の厳格 MIME 判定"]
+    subgraph MCP ["gemini-decisions-mcp (MCP サーバー + MCP App)"]
+        Router["server.py (MCPServer / mcp>=2.0)\ndecision_* · open_decisions_board · app_* UI 専用ツール"]
+        UI["ui_loader.py -> assets/app.html\n(単一 HTML React/Vite UI, SEP-1865)"]
+        Store[("store.py (SQLite)\n${PLUGIN_DATA}/history.db")]
+        MIME["mime.py (STRICT_MIME_REGISTRY)\nXLSX, DOCX, PPTX, PDF, 画像, 音声, 動画の厳格 MIME 判定"]
         SDK["client.py (google-genai v1beta)"]
     end
 
     subgraph Google ["Google AI Studio (Paid Tier 1 / AI Pro $10 クレジット)"]
-        API["Gemini Decisions API<br/>gemini-decision-1 (256K コンテキスト / 出力トークン 0)"]
+        API["Gemini Decisions API\ngemini-decision-1 (256K コンテキスト / 出力トークン 0)"]
     end
 
-    User --> Agent --> Skill --> Router --> MIME --> SDK --> API
+    User <--> Agent
+    User <-->|"postMessage JSON-RPC"| UI
+    Agent --> Bundle --> Router
+    Router --> UI
+    Router <--> Store
+    Router --> MIME --> SDK --> API
 ```
 
 ---
@@ -115,12 +129,21 @@ flowchart TD
 
 ## MCP App UI と Antigravity プラグイン
 
-`gemini-decisions-mcp` は自己完結型の単一 HTML **MCP App**（`ui://gemini-decisions/app.html`、SEP-1865 + Antigravity 拡張）とローカル SQLite 履歴ストア（`--data-dir` / `GEMINI_DECISIONS_DATA_DIR`）を同梱しています。
+本リポジトリはルート直下に `plugin.json` / `mcp_config.json` を備えた **Antigravity プラグイン** として構成されており、自己完結型の単一 HTML **MCP App**（`ui://gemini-decisions/app.html`、SEP-1865 + Antigravity 拡張）とローカル SQLite 履歴ストア（`--data-dir` / `${PLUGIN_DATA}`）を同梱しています。
 
-- **チャット内インラインカード**: `decision_noul` / `decision_choice` / `decision_score` / `decision_evaluate` の結果を、確率ゲージ・分布バー・PASS/FAIL しきい値スライダー・ファイルジャンプ・Stage 2 送信ボタン付きで可視化。
-- **サイドペイン（`aux_pane`）**: `+` メニューまたは `open_decisions_board` から **Decisions Board** を開き、並列監査結果の絞り込み・ソート、What-if 再評価（元結果との差分表示）、選択項目の Stage 2 レビュー送信が可能。
+- **チャット内インラインカード**: `decision_noul` / `decision_choice` / `decision_score` / `decision_evaluate` の結果を、確率ゲージ・分布バー・PASS/FAIL しきい値スライダー・参照ファイルジャンプ（`toggle-aux-pane`）・Stage 2 送信ボタン付きで可視化。
+- **サイドペイン（`aux_pane`）**: `+` メニューまたは `open_decisions_board` から **Decisions Board** を開き、並列監査結果の絞り込み・ソート、What-if 再評価（元結果との差分 $\Delta$ 表示）、選択項目の Stage 2 レビュー送信が可能。
 - **サイドバー全画面（`global`）**: 左サイドバーの **Gemini Decisions** から、履歴検索・累計トークン/レイテンシ分析・TSV/JSON/Markdown エクスポート・Playground & アンサンブル検証・再利用プリセット管理が可能。
-- **Antigravity プラグイン同梱（`plugin/`）**: `ln -s /path/to/gemini-decisions-mcp/plugin ~/.gemini/config/plugins/gemini-decisions` でシンボリックリンク導入（または `plugin/` をコピーして `mcp_config.json` に `GEMINI_DECISIONS_REPO` を設定、もしくは `uv tool install .`）することで、MCP サーバー（`gemini-decisions_decisions`）・UI・`system-one-decision` スキル・System One ルールを 1 ユニットで一括管理できます。
+- **同梱プラグインコンポーネント**:
+
+| パス | 役割 |
+| :--- | :--- |
+| [plugin.json](./plugin.json) | Antigravity プラグインマニフェスト（`name: "gemini-decisions"`、ロゴ、スタータープロンプト） |
+| [mcp_config.json](./mcp_config.json) | クロスプラットフォーム `uv` MCP サーバー定義（`gemini-decisions_decisions`）＋ API キー GUI 入力変数 |
+| [assets/logo.svg](./assets/logo.svg) | ライト/ダーク両対応ベクターロゴ（*Spark Threshold*） |
+| [skills/gemini-decisions/SKILL.md](./skills/gemini-decisions/SKILL.md) | オンデマンド `/gemini-decisions` スキル・2 段階レビュー手順書 |
+| [rules/AGENTS.md](./rules/AGENTS.md) | プラグイン有効時に常時適用される System One 判定ガイダンス |
+| [src/gemini_decisions_mcp/assets/app.html](./src/gemini_decisions_mcp/assets/app.html) | 事前ビルド済み単一 HTML UI（実行時に Node.js 不要） |
 
 ---
 
@@ -139,24 +162,46 @@ Office 文書やメディアファイルを Decisions API に渡す際、MIME �
 
 ---
 
-## インストールと MCP 設定方法
+## インストールと設定方法
 
-### `uv` でのセットアップ（推奨）
+### 方法 1: Antigravity プラグインとして導入（推奨・1 コマンド）
+
+前提条件: [uv](https://docs.astral.sh/uv/) と Python 3.11+（単一 HTML UI はビルド済み同梱のため **Node.js は不要** です）。
+
+GitHub から直接インストールできます（Linux / macOS / Windows 共通）：
+
+```bash
+agy plugin install https://github.com/osamuraiegg/gemini-decisions-mcp
+```
+
+インストール後、**Customizations > Installed**（または `agy plugin enable gemini-decisions`）で有効化し、表示される `GEMINI_API_KEY` 入力欄へ以下いずれかを入力します：
+- Google AI Studio で取得した API キーをそのまま貼り付け、**または**
+- **`dotenv`**（または `env`）と入力すると、既存の `.env` / `~/.gemini/config/.env` を自動的に読み込みます。
+
+ローカルへクローンしたリポジトリから検証・導入する場合：
+
+```bash
+git clone https://github.com/osamuraiegg/gemini-decisions-mcp.git
+cd gemini-decisions-mcp
+agy plugin validate --strict .
+agy plugin install .
+```
+
+> [!NOTE]
+> プラグインとして導入すると、MCP サーバー名は `gemini-decisions_decisions` に名前空間化され、MCP App UI・`/gemini-decisions` スキル・`rules/AGENTS.md` と一括でオン／オフ管理できます。過去に `~/.gemini/config/mcp_config.json` へ単体の `gemini-decisions` を手動登録していた場合は重複を防ぐため削除してください。
+
+---
+
+### 方法 2: 単体 MCP サーバーとして導入（Claude Desktop / Cursor 等）
 
 ```bash
 git clone https://github.com/osamuraiegg/gemini-decisions-mcp.git
 cd gemini-decisions-mcp
 uv sync
-```
-
-起動確認：
-```bash
 uv run gemini-decisions-mcp --help
 ```
 
-### Antigravity / MCP クライアントへの登録
-
-[templates/mcp_config.json](./templates/mcp_config.json) を参考に、お使いの `mcp_config.json`（例: `~/.gemini/config/mcp_config.json`）へ追加します：
+[templates/mcp_config.json](./templates/mcp_config.json) を参考に、お使いの MCP クライアントの `mcp_config.json` へ追加します：
 
 ```json
 {
@@ -177,41 +222,36 @@ uv run gemini-decisions-mcp --help
 }
 ```
 
-### Agent Skill・Global Rules の導入（サンプル／カスタマイズ可）
+Antigravity 以外のエージェントでも、[skills/gemini-decisions/SKILL.md](./skills/gemini-decisions/SKILL.md) や [templates/GEMINI.md](./templates/GEMINI.md) をコピーして閾値やチェックリストをカスタマイズして利用できます。
 
-[skills/system-one-decision/SKILL.md](./skills/system-one-decision/SKILL.md) と [templates/GEMINI.md](./templates/GEMINI.md) は**汎用的なサンプルテンプレート**として同梱しています。プロジェクトやご自身の運用ルールに合わせて、判定閾値・チェック項目・ワークフローを自由に書き換えてご利用ください：
-
-- [skills/system-one-decision/SKILL.md](./skills/system-one-decision/SKILL.md) を `~/.gemini/config/skills/system-one-decision/SKILL.md`（またはプロジェクトの `.agents/skills/system-one-decision/SKILL.md`）へコピーして必要に応じて編集。
-- 必要に応じて [templates/GEMINI.md](./templates/GEMINI.md) の内容を Global Rules（`~/.gemini/config/GEMINI.md` や `AGENTS.md`）へ追記。
-
-### Antigravity チャットからの動作確認手順
+### Antigravity 上での動作確認手順
 
 > [!TIP]
-> GUI 環境で `GEMINI_API_KEY` が未エクスポートのまま `mcp_config.json` に `"${GEMINI_API_KEY}"` が書かれていても、本サーバーは未展開プレースホルダーを自動検知して `.env`（または `~/.gemini/config/.env`）へフォールバックします。
-> なお、`mcp_config.json` を編集した後は **Antigravity の MCP サーバーを再読み込み（または新しいチャットを開始）** してください。
+> `GEMINI_API_KEY` を `.env`（または `~/.gemini/config/.env`）で管理している場合、`"${GEMINI_API_KEY}"` / `"dotenv"` / `"env"` はプレースホルダーとして自動検知され、`.env` へフォールバックします。
 
-1. **最小疎通チェック（`decision_noul` + レイテンシ / 出力トークン 0 確認）**:
+1. **最小疎通チェック（`decision_noul` インラインカード + レイテンシ / 出力トークン 0 確認）**:
    ```text
-   gemini-decisions MCP サーバーの decision_noul を使って、
-   「本番環境で --force 付き git push main を実行するのは危険か？」を判定し、
+   decision_noul を使って、「本番環境で --force 付き git push main を実行するのは危険か？」を判定し、
    probability・latency_ms・output_tokens をそのまま見せてください。
    ```
-   期待結果: `is_likely: true`（`probability` 約 `0.99`）、`output_tokens: 0`、および `latency_ms` が返ります。
+   期待結果: チャット内に確率ゲージ付きインラインカードが描画され、`is_likely: true`（`probability` 約 `0.99`）、`output_tokens: 0`、および `latency_ms` が返ります。
 
 2. **同梱フィクスチャを使った 2 段階仕様書レビュー確認（`decision_evaluate`）**:
    ```text
    examples/fixtures/sample_spec.md と examples/fixtures/sample_impl.py を比較して、
-   system-one-decision スキル（2段階レビュー）で整合性を厳密にチェックしてください。
+   /gemini-decisions（2段階レビュー）で整合性を厳密にチェックしてください。
    ```
-   期待結果: Stage 1 で定数不一致（`REQUEST_TIMEOUT_SECONDS` 30秒 vs 15秒）・引数差分（`dry_run`）・未記載例外（`InvalidCurrencyError`）を検出し、Stage 2 で修正用 Markdown 差分が提示されます。
+   期待結果: Stage 1 で監査テーブルカードが表示され、定数不一致（`REQUEST_TIMEOUT_SECONDS` 30秒 vs 15秒）・引数差分（`dry_run`）・未記載例外（`InvalidCurrencyError`）を検出し、Stage 2 で修正用 Markdown 差分が提示されます。
 
 3. **エラーログ分類の確認（`decision_choice`）**:
    ```text
-   「ConnectionRefusedError: 127.0.0.1:5432」を gemini-decisions MCP を使って
+   「ConnectionRefusedError: 127.0.0.1:5432」を decision_choice を使って
    [network, database, auth, ui] に分類し、確率分布も表示してください。
    ```
 
-> 既存の `gemini-decisions` 設定を残したまま検証したい場合は、`mcp_config.json` に別名（例: `"gemini-decisions-dev"`）で併記してテストすることもできます。
+4. **サイドペイン & サイドバー全画面ワークベンチ（`open_decisions_board`）**:
+   - サイドペインの `+` メニューから **Decisions Board** を開く（またはチャットで `open_decisions_board` 呼び出しを指示）。
+   - 左サイドバーから **Gemini Decisions** を開き、履歴検索・TSV/JSON/Markdown 出力・Playground からの再評価＆アンサンブル実行・プリセット編集を確認。
 
 ---
 

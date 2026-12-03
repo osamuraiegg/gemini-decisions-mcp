@@ -36,7 +36,7 @@ def _candidate_env_paths(env_file: Path | None = None) -> list[Path]:
 
 
 def _is_unset_or_placeholder(value: str | None) -> bool:
-    """Return True if an env value is missing, blank, or an unexpanded template placeholder."""
+    """Return True if an env value is missing, blank, or a template/dotenv placeholder."""
     if not value:
         return True
     stripped = value.strip()
@@ -44,7 +44,14 @@ def _is_unset_or_placeholder(value: str | None) -> bool:
         return True
     if (stripped.startswith("${") and stripped.endswith("}")) or stripped.startswith("$"):
         return True
-    return stripped in {"your-gemini-api-key-here", "YOUR_API_KEY"}
+    return stripped.lower() in {
+        "your-gemini-api-key-here",
+        "your_api_key",
+        "dotenv",
+        ".env",
+        "env",
+        "use-dotenv",
+    }
 
 
 def load_env_file(env_file: Path | None = None) -> Path | None:

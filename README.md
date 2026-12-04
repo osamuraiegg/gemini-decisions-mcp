@@ -187,7 +187,7 @@ When sending Office documents or binary media to `gemini-decision-1`, ambiguous 
 
 ### Option 1: Install as an Antigravity Plugin (Recommended)
 
-Prerequisites: [uv](https://docs.astral.sh/uv/) and Python 3.11+ (Node.js is **not** required — the single-file UI is pre-bundled).
+Prerequisites: [uv](https://docs.astral.sh/uv/) and Python 3.11+ (neither manual `google-genai` SDK installation nor Node.js is required — `uv` automatically creates an isolated environment in `${PLUGIN_DATA}/venv` from `uv.lock`, keeping `${PLUGIN_ROOT}` read-only, and the single-file UI is pre-bundled).
 
 Install directly from GitHub in one command (works on Linux, macOS, and Windows):
 

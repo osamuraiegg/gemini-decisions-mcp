@@ -187,7 +187,7 @@ Office 文書やメディアファイルを Decisions API に渡す際、MIME �
 
 ### 方法 1: Antigravity プラグインとして導入（推奨・1 コマンド）
 
-前提条件: [uv](https://docs.astral.sh/uv/) と Python 3.11+（単一 HTML UI はビルド済み同梱のため **Node.js は不要** です）。
+前提条件: [uv](https://docs.astral.sh/uv/) と Python 3.11+（`google-genai` SDK の手動インストールや **Node.js は不要** です — `uv` が `uv.lock` から `${PLUGIN_DATA}/venv` へ依存関係を自動隔離インストールするため `${PLUGIN_ROOT}` は読み取り専用のまま保たれ、単一 HTML UI もビルド済み同梱です）。
 
 GitHub から直接インストールできます（Linux / macOS / Windows 共通）：
 

@@ -4,6 +4,7 @@
       "command": "uv",
       "args": [
         "run",
+        "--frozen",
         "--directory",
         "${PLUGIN_ROOT}",
         "gemini-decisions-mcp",
@@ -11,7 +12,9 @@
         "${PLUGIN_DATA}"
       ],
       "env": {
-        "GEMINI_API_KEY": "${GEMINI_API_KEY}"
+        "GEMINI_API_KEY": "${GEMINI_API_KEY}",
+        "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv",
+        "PYTHONDONTWRITEBYTECODE": "1"
       },
       "variables": [
         {

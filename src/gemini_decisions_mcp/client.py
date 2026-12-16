@@ -118,11 +118,32 @@ def resolve_default_model(model: str | None = None) -> str:
     return DEFAULT_MODEL
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Return True if an exception represents an HTTP 429 / RESOURCE_EXHAUSTED rate limit."""
+    for attr in ("code", "status_code"):
+        if getattr(exc, attr, None) == 429:
+            return True
+    msg = str(exc).lower()
+    return "429" in msg or "resource_exhausted" in msg or "rate limit" in msg
+
+
 class DecisionsClient:
     """Async wrapper around the Google GenAI Decisions API (gemini-decision-2)."""
 
-    def __init__(self, default_api_key: str | None = None) -> None:
+    def __init__(
+        self,
+        default_api_key: str | None = None,
+        max_retries: int | None = None,
+        retry_base_delay: float = 0.75,
+    ) -> None:
         self.default_api_key = default_api_key
+        if max_retries is None:
+            try:
+                max_retries = max(0, int(os.environ.get("GEMINI_DECISION_MAX_RETRIES", "2")))
+            except ValueError:
+                max_retries = 2
+        self.max_retries = max(0, max_retries)
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
         self._clients: dict[str, genai.Client] = {}
 
     def get_client(self, api_key: str | None = None) -> genai.Client:
@@ -152,8 +173,31 @@ class DecisionsClient:
                 questions=questions,
             )
 
-        try:
-            return await asyncio.to_thread(_call_api)
-        except Exception as exc:
-            logger.error("Decisions API request failed: %s", exc)
-            raise ToolError(f"Gemini Decisions API error: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                return await asyncio.to_thread(_call_api)
+            except Exception as exc:
+                last_exc = exc
+                if _is_rate_limit_error(exc) and attempt < self.max_retries:
+                    delay = self.retry_base_delay * (2**attempt)
+                    logger.warning(
+                        "Decisions API rate-limited (attempt %d/%d); retrying in %.2fs",
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                logger.error("Decisions API request failed: %s", exc)
+                if _is_rate_limit_error(exc):
+                    raise ToolError(
+                        "Gemini Decisions API rate limit reached (429 / RESOURCE_EXHAUSTED). "
+                        "If using the AI Studio Free Tier, wait briefly, bundle questions into "
+                        "fewer decision_evaluate calls, or link a Paid Tier billing account. "
+                        f"Original error: {exc}"
+                    ) from exc
+                raise ToolError(f"Gemini Decisions API error: {exc}") from exc
+
+        raise ToolError(f"Gemini Decisions API error: {last_exc}") from last_exc

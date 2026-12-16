@@ -123,6 +123,104 @@ BUILTIN_PRESETS: list[dict[str, Any]] = [
             }
         },
     },
+    {
+        "id": "builtin-model-effort-router",
+        "name": "Task Complexity & Model Router",
+        "description": "Route new tasks, subagent delegations, or stateless requests to lightweight, standard, or frontier tiers without breaking active chat prompt caches.",
+        "kind": "evaluate",
+        "default_state": "Rename the helper function parse_cfg to load_config in utils.py and update its 3 call sites.",
+        "questions": {
+            "route_tier": {
+                "type": "choice",
+                "instructions": "Select the most cost-effective model tier required to solve this task accurately.",
+                "criteria": {
+                    "fast_lightweight": "Simple formatting, renaming, boilerplate, short Q&A, or single-file mechanical edits.",
+                    "standard_coding": "Typical multi-file feature implementation, bug fix, or unit test authoring with clear requirements.",
+                    "frontier_reasoning": "Deep architecture design, subtle concurrency/security bugs, ambiguous trade-offs, or large cross-cutting refactors.",
+                    "other": "Non-engineering or out-of-scope request needing clarification before routing.",
+                },
+            },
+            "complexity": {
+                "type": "score",
+                "instructions": "Rate the cognitive and engineering complexity of this task.",
+                "criteria": [
+                    "Trivial - mechanical edit or lookup",
+                    "Low - localized single-component task",
+                    "Medium - multi-file logic with edge cases",
+                    "High - architectural, high-risk, or deep reasoning required",
+                ],
+            },
+            "needs_human_confirm": {
+                "type": "noul",
+                "instructions": "Does this task involve ambiguity, breaking changes, or irreversible side effects that should be confirmed with the user first?",
+                "criteria": {
+                    "true_description": "Requirements are ambiguous or execution carries breaking/irreversible impact.",
+                    "false_description": "Task scope is clear and safe to execute directly.",
+                },
+            },
+        },
+    },
+    {
+        "id": "builtin-context-pruner",
+        "name": "Context Relevance Pruner",
+        "description": "Filter candidate files or search snippets before passing them to a generative LLM to cut input token usage.",
+        "kind": "evaluate",
+        "default_state": "Task: Fix 504 timeout on checkout API.\nCandidate snippet: README section describing logo asset colors.",
+        "questions": {
+            "is_directly_relevant": {
+                "type": "noul",
+                "instructions": "Does this candidate document or snippet contain information directly needed to solve the stated task?",
+                "criteria": {
+                    "true_description": "Contains concrete code, config, logs, or specs directly relevant to solving the task.",
+                    "false_description": "Tangential, outdated, or unrelated content that would only add noise.",
+                },
+            },
+            "relevance_score": {
+                "type": "score",
+                "instructions": "Rate how valuable this candidate context is for answering or solving the task.",
+                "criteria": [
+                    "Irrelevant noise - drop from context",
+                    "Background only - optional",
+                    "Useful supporting detail",
+                    "Essential primary evidence - must include",
+                ],
+            },
+        },
+    },
+    {
+        "id": "builtin-media-prescreening",
+        "name": "Multimodal Pre-Screening Filter",
+        "description": "Pre-screen screenshots, PDFs, audio, or video before invoking expensive multimodal generative models.",
+        "kind": "evaluate",
+        "default_state": "Pass a local file path (e.g. screenshot.png, report.pdf, call.mp3, clip.mp4) or structured media dict with resolution='low'.",
+        "questions": {
+            "has_anomaly_or_signal": {
+                "type": "noul",
+                "instructions": "Does this media asset show an error, anomaly, missing required element, or actionable signal?",
+                "criteria": {
+                    "true_description": "Visible error, defect, compliance issue, or notable actionable event is present.",
+                    "false_description": "Normal/clean state with no actionable anomaly.",
+                },
+            },
+            "worth_deep_inspection": {
+                "type": "noul",
+                "instructions": "Should this media asset be escalated to a full generative multimodal model or human reviewer for detailed analysis?",
+                "criteria": {
+                    "true_description": "Requires detailed explanation, transcription, or manual follow-up.",
+                    "false_description": "Can be cleared automatically without further inspection.",
+                },
+            },
+            "priority": {
+                "type": "score",
+                "instructions": "Rate the review priority of this media asset.",
+                "criteria": [
+                    "Low - routine / skip",
+                    "Medium - inspect when convenient",
+                    "High - inspect immediately",
+                ],
+            },
+        },
+    },
 ]
 
 

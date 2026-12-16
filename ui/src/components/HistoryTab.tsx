@@ -101,6 +101,16 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
             0
           </span>
         </div>
+        <div className="stat-tile">
+          <span className="subtle">{t(locale, 'estimatedCost')}</span>
+          <span className="stat-value">
+            {stats.total_input_tokens === 0
+              ? '$0.0000'
+              : (stats.total_input_tokens / 1_000_000) * 0.1 < 0.0001
+                ? '< $0.0001'
+                : `$${((stats.total_input_tokens / 1_000_000) * 0.1).toFixed(4)}`}
+          </span>
+        </div>
       </div>
 
       <div className="card">

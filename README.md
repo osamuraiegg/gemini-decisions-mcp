@@ -60,9 +60,9 @@ Follow these steps to avoid the most common setup pitfalls:
    - *Note*: Credits reset monthly, do not roll over to the next month, and apply only to the subscribing account (see [Benefits Help](https://developers.google.com/profile/help/benefits) and the [official credit guide](https://aistudio.google.com/learn/use-google-ai-plan-credits-in-ai-studio)).
 
 ### Step 2: Paid Tier 1 & the Prepay `$0` Lock Pitfall
-1. **Free Tier vs. Paid Tier 1 Latency**:
-   - The Free Tier uses a shared queue and is prone to throttling and latency spikes.
-   - Upgrading the project to **Paid Tier 1** (by linking your Billing Account) avoids Free Tier throttling and achieves **~150–350 ms** end-to-end latency from Japan (181–221 ms median in baseline runs; varies with Google backend routing/load).
+1. **Free Tier vs. Paid Tier 1**:
+   - **Trying at $0 (Free Tier)**: An API key from a Google AI Studio project with **no Billing Account linked** will never incur charges and works within the AI Studio Free Tier (the server includes automatic exponential backoff retries on `429` rate limits). *Note*: Free Tier inputs may be used by Google to improve its products.
+   - **Production / Low Latency (Paid Tier 1)**: Linking a Billing Account removes Free Tier throttling, keeps data out of product training, and achieves **~150–350 ms** end-to-end latency from Japan (181–221 ms median in baseline runs; varies with Google backend routing/load).
 2. **The Prepay `$0` Lock Trap (`402 RESOURCE_EXHAUSTED`)**:
    - Even when you have active Cloud Credits ($10/mo), Google AI Studio may temporarily reject API calls with `402 RESOURCE_EXHAUSTED` (`Your prepayment credits are depleted`) if your AI Studio **Prepay balance is $0 / ¥0**.
    - **How to unlock**: Make the minimum Prepay top-up (e.g., **$5** or **¥800**). Once unlocked, **your $10 monthly Google Cloud Credits are consumed first automatically**, leaving your prepaid top-up balance untouched until credits are exhausted.

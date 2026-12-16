@@ -181,3 +181,37 @@ flowchart TD
 For high-stakes or real-time control decisions (such as production action guards or autonomous agent control):
 1. Combine a primary `choice` question with an independent binary `noul` safety check (e.g., `safety_override_needed`, `requires_confirmation`, or `jump_needed`) and a `score` (`danger` / `severity`) in a single `decision_evaluate` call.
 2. Apply a deterministic guard: if the binary `noul` probability exceeds `0.5` or the `score` crosses your safety threshold, override passive/risky choices with the safe fallback action.
+
+---
+
+### Pattern I: Task Complexity & Model / Effort Routing (Quota Conservation)
+Before starting a new task/session, delegating to a subagent/worker, or routing a stateless pipeline request, score the incoming task in a single `decision_evaluate` call:
+1. Bundle `route_tier` (`choice`: `fast_lightweight`, `standard_coding`, `frontier_reasoning`, `other`), `complexity` (`score`: 4 levels), and `needs_human_confirm` (`noul`) into one request.
+2. Route trivial/mechanical work (`fast_lightweight`) to lightweight models and reserve frontier models for genuinely complex or ambiguous tasks. If `choice.confidence < 0.6`, fall back to a safe default tier or ask the user.
+3. **Prompt-Cache Rule**: Never switch the main conversation's active model mid-thread—switching models invalidates the prompt cache and increases token/quota consumption. Restrict model routing to **new session/task start**, **subagent/worker delegation**, or **stateless batch/API routing**.
+
+---
+
+### Pattern J: Context Relevance Pruning (Input Token Compression)
+When investigating large codebases, logs, or search results:
+1. Evaluate candidate files or snippets with `decision_noul` (or `decision_evaluate` pairing `is_directly_relevant` + `relevance_score`) before loading full contents into the generative LLM context.
+2. Pass only high-relevance candidates (e.g., `probability >= 0.7`) to the downstream model, dropping irrelevant noise.
+
+---
+
+### Pattern K: Multimodal Pre-Screening (Media Filter)
+Before running heavy multimodal generation, transcription, or deep PDF/video analysis:
+1. Pass local paths or structured media dicts with `resolution: "low"` (for images, video, or PDFs) into `decision_evaluate` with `has_anomaly_or_signal` (`noul`) and `worth_deep_inspection` (`noul`).
+2. Escalate only flagged assets to full generative multimodal models or human review.
+
+---
+
+## Prompt & Question Design Guardrails
+
+Follow these official Decisions API best practices to keep probabilities well-calibrated:
+- **Bundle related questions in one `decision_evaluate` call**: Shared input is billed once per request (no context caching is available), and bundling also minimizes Free Tier request count.
+- **Never rely on question keys**: The model does not see question keys (`q_1`, `is_risky`, etc.) — state the full question and criteria explicitly in `instructions` and `criteria`.
+- **Use `"other"` for catch-all choices**: The API sorts `choice` option keys alphabetically, so use a non-positional key like `"other"` rather than `"none_of_the_above"`.
+- **Check `confidence` before automating**: On `choice` and `score`, fall back to human review or a safer default when `confidence < 0.6`.
+- **Prefer positive phrasing**: Ask `"Is the tier Gold?"` and invert in code (`1 - p`) rather than negated questions like `"Is the tier NOT Gold?"`.
+- **Avoid extreme hard-coded cutoffs**: Although `gemini-decision-2` spans `[0, 1]`, prefer practical thresholds (e.g. `0.75–0.90` / `0.10–0.25`) tuned on representative samples rather than `>= 0.99`.

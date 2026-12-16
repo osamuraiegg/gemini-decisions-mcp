@@ -250,3 +250,33 @@ def test_decisions_client_caches_client_per_api_key() -> None:
         assert c1 is c2
         assert c1 is not c3
         assert mock_client_cls.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_decisions_client_retries_on_429_and_surfaces_friendly_error() -> None:
+    calls = 0
+
+    def flaky_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls < 2:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+        return SimpleNamespace(answers={}, usage=SimpleNamespace(total_input_tokens=10))
+
+    fake_genai_client = SimpleNamespace(decisions=SimpleNamespace(create=flaky_create))
+    dc = DecisionsClient(default_api_key="dummy", max_retries=2, retry_base_delay=0.0)
+    with patch.object(dc, "get_client", return_value=fake_genai_client):
+        res = await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+        assert res.usage.total_input_tokens == 10
+        assert calls == 2
+
+    def always_429(**kwargs):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: free tier limit")
+
+    fake_429_client = SimpleNamespace(decisions=SimpleNamespace(create=always_429))
+    dc_fail = DecisionsClient(default_api_key="dummy", max_retries=1, retry_base_delay=0.0)
+    with (
+        patch.object(dc_fail, "get_client", return_value=fake_429_client),
+        pytest.raises(ToolError, match="rate limit reached"),
+    ):
+        await dc_fail.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})

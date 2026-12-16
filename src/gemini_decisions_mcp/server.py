@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
-from .client import DecisionsClient
+from .client import DecisionsClient, resolve_default_model
 from .formatting import format_answer, get_field
 from .mime import normalize_input
 from .store import DecisionStore
@@ -33,6 +33,43 @@ BOARD_UI_META: dict[str, Any] = {
 APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
 
 
+def _extract_modality_tokens(raw_usage: Any) -> list[dict[str, Any]]:
+    """Normalize input_tokens_by_modality from SDK objects or dicts."""
+    raw_items = get_field(raw_usage, "input_tokens_by_modality", None)
+    if not raw_items:
+        return []
+    result: list[dict[str, Any]] = []
+    for entry in raw_items:
+        modality = get_field(entry, "modality", None)
+        tokens = get_field(entry, "tokens", get_field(entry, "token_count", None))
+        if modality is None or tokens is None:
+            continue
+        mod_str = str(getattr(modality, "value", modality)).lower()
+        result.append({"modality": mod_str, "tokens": int(tokens)})
+    return result
+
+
+def _merge_modality_tokens(per_run: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sum input_tokens_by_modality across ensemble runs."""
+    totals: dict[str, int] = {}
+    for run in per_run:
+        usage = run.get("usage") or {}
+        for item in usage.get("input_tokens_by_modality") or []:
+            mod = str(item.get("modality", "")).lower()
+            if mod:
+                totals[mod] = totals.get(mod, 0) + int(item.get("tokens", 0))
+    return [{"modality": mod, "tokens": tok} for mod, tok in totals.items()]
+
+
+def _format_usage_tokens(usage: dict[str, Any]) -> str:
+    total = int(usage.get("input_tokens", 0))
+    by_mod = usage.get("input_tokens_by_modality") or []
+    if by_mod and (len(by_mod) > 1 or by_mod[0].get("modality") != "text"):
+        breakdown = ", ".join(f"{m['modality']}:{m['tokens']}" for m in by_mod)
+        return f"{total} in ({breakdown}) / 0 out tokens"
+    return f"{total} in / 0 out tokens"
+
+
 def _summarize_noul(
     question_id: str, answer: dict[str, Any], usage: dict[str, Any], latency_ms: float
 ) -> str:
@@ -41,7 +78,7 @@ def _summarize_noul(
     verdict = "YES" if prob >= 0.5 else "NO"
     return (
         f"[noul:{question_id}] {verdict} (p={prob:.3f}, conf={conf:.3f}) | "
-        f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+        f"{_format_usage_tokens(usage)} | {latency_ms:.1f}ms"
     )
 
 
@@ -56,7 +93,7 @@ def _summarize_choice(
     extra = f" | top: {top_str}" if top_str else ""
     return (
         f"[choice:{question_id}] {choice} (conf={conf:.3f}){extra} | "
-        f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+        f"{_format_usage_tokens(usage)} | {latency_ms:.1f}ms"
     )
 
 
@@ -70,7 +107,7 @@ def _summarize_score(
     scale = f"/{max_level}" if max_level > 0 else ""
     return (
         f"[score:{question_id}] {score:.2f}{scale} (conf={conf:.3f}) | "
-        f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
+        f"{_format_usage_tokens(usage)} | {latency_ms:.1f}ms"
     )
 
 
@@ -81,10 +118,7 @@ def _summarize_evaluate(
     latency_ms: float,
 ) -> str:
     lines: list[str] = [
-        (
-            f"[evaluate] {len(answers)} questions | "
-            f"{usage.get('input_tokens', 0)} in / 0 out tokens | {latency_ms:.1f}ms"
-        )
+        f"[evaluate] {len(answers)} questions | {_format_usage_tokens(usage)} | {latency_ms:.1f}ms"
     ]
     for q_id, ans in answers.items():
         q_type = questions.get(q_id, {}).get("type", "unknown")
@@ -225,7 +259,6 @@ def _normalize_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict
 
 def create_server(
     default_api_key: str | None = None,
-    include_legacy_aliases: bool = True,
     data_dir: str | Path | None = None,
     app_html_path: str | Path | None = None,
 ) -> MCPServer:
@@ -234,7 +267,7 @@ def create_server(
         name="gemini-decisions",
         instructions=(
             "MCP server routing System One decision and evaluation requests to Google Gemini "
-            "Decisions API (gemini-decision-1). Supports multimodal input (Excel, Word, "
+            "Decisions API (gemini-decision-2). Supports multimodal input (Excel, Word, "
             "PowerPoint, PDF, Images, Audio, Video, Text) with zero output tokens, calibrated "
             "probabilities, and an interactive Antigravity MCP App UI (inline cards, side-pane "
             "audit board, and sidebar history/experiment workbench)."
@@ -257,16 +290,17 @@ def create_server(
     async def _raw_evaluate(
         state: str | dict[str, Any] | list[Any],
         questions: dict[str, dict[str, Any]],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, Any]:
+        resolved_model = resolve_default_model(model)
         normalized_input = normalize_input(state)
         normalized_questions = _normalize_questions(questions)
         started = time.perf_counter()
         res = await decisions_client.create_decision(
             input_data=normalized_input,
             questions=normalized_questions,
-            model=model,
+            model=resolved_model,
             api_key=api_key,
         )
         latency_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -291,19 +325,20 @@ def create_server(
                 or 0
             ),
             "output_tokens": 0,
+            "input_tokens_by_modality": _extract_modality_tokens(raw_usage),
         }
 
         return {
             "answers": formatted_answers,
             "usage": usage,
             "latency_ms": latency_ms,
-            "model": model,
+            "model": resolved_model,
         }
 
     async def _handle_evaluate(
         state: str | dict[str, Any] | list[Any],
         questions: dict[str, dict[str, Any]],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         api_key: str | None = None,
         tool_name: str = "decision_evaluate",
         label: str | None = None,
@@ -320,9 +355,10 @@ def create_server(
         stored = store.save_run(
             tool_name=tool_name,
             kind="evaluate",
-            model=model,
+            model=eval_res["model"],
             latency_ms=eval_res["latency_ms"],
             input_tokens=eval_res["usage"]["input_tokens"],
+            input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
             questions=questions,
             answers=eval_res["answers"],
@@ -341,7 +377,7 @@ def create_server(
             "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
-            "model": model,
+            "model": eval_res["model"],
         }
         return _tool_result(summary, payload)
 
@@ -349,7 +385,7 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
         criteria: dict[str, str] | None = None,
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         question_id: str = "noul",
         api_key: str | None = None,
     ) -> CallToolResult:
@@ -372,9 +408,10 @@ def create_server(
         stored = store.save_run(
             tool_name="decision_noul",
             kind="noul",
-            model=model,
+            model=eval_res["model"],
             latency_ms=eval_res["latency_ms"],
             input_tokens=eval_res["usage"]["input_tokens"],
+            input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
             questions=questions,
             answers=eval_res["answers"],
@@ -396,7 +433,7 @@ def create_server(
             "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
-            "model": model,
+            "model": eval_res["model"],
         }
         return _tool_result(summary, payload)
 
@@ -404,7 +441,7 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
         criteria: dict[str, str | None],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         question_id: str = "choice",
         api_key: str | None = None,
     ) -> CallToolResult:
@@ -425,9 +462,10 @@ def create_server(
         stored = store.save_run(
             tool_name="decision_choice",
             kind="choice",
-            model=model,
+            model=eval_res["model"],
             latency_ms=eval_res["latency_ms"],
             input_tokens=eval_res["usage"]["input_tokens"],
+            input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
             questions=questions,
             answers=eval_res["answers"],
@@ -449,7 +487,7 @@ def create_server(
             "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
-            "model": model,
+            "model": eval_res["model"],
         }
         return _tool_result(summary, payload)
 
@@ -457,7 +495,7 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
         criteria: list[str],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         question_id: str = "score",
         api_key: str | None = None,
     ) -> CallToolResult:
@@ -478,9 +516,10 @@ def create_server(
         stored = store.save_run(
             tool_name="decision_score",
             kind="score",
-            model=model,
+            model=eval_res["model"],
             latency_ms=eval_res["latency_ms"],
             input_tokens=eval_res["usage"]["input_tokens"],
+            input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
             questions=questions,
             answers=eval_res["answers"],
@@ -503,7 +542,7 @@ def create_server(
             "summary_text": summary,
             "usage": eval_res["usage"],
             "latency_ms": eval_res["latency_ms"],
-            "model": model,
+            "model": eval_res["model"],
         }
         return _tool_result(summary, payload)
 
@@ -527,7 +566,7 @@ def create_server(
     async def decision_evaluate(
         state: str | dict[str, Any] | list[Any],
         questions: dict[str, dict[str, Any]],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         api_key: str | None = None,
     ) -> CallToolResult:
         return await _handle_evaluate(
@@ -538,7 +577,7 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
         criteria: dict[str, str] | None = None,
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         question_id: str = "noul",
         api_key: str | None = None,
     ) -> CallToolResult:
@@ -555,7 +594,7 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
         criteria: dict[str, str | None],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         question_id: str = "choice",
         api_key: str | None = None,
     ) -> CallToolResult:
@@ -572,7 +611,7 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         instructions: str | dict[str, Any] | list[Any],
         criteria: list[str],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         question_id: str = "score",
         api_key: str | None = None,
     ) -> CallToolResult:
@@ -586,13 +625,13 @@ def create_server(
         )
 
     tool_specs = [
-        ("decision_evaluate", "jev_evaluate", decision_evaluate, _EVALUATE_DESC, "Parallel Decision Evaluation"),
-        ("decision_noul", "jev_noul", decision_noul, _NOUL_DESC, "Binary Decision (Noul)"),
-        ("decision_choice", "jev_choice", decision_choice, _CHOICE_DESC, "Categorical Decision (Choice)"),
-        ("decision_score", "jev_score", decision_score, _SCORE_DESC, "Rubric Decision (Score)"),
+        ("decision_evaluate", decision_evaluate, _EVALUATE_DESC, "Parallel Decision Evaluation"),
+        ("decision_noul", decision_noul, _NOUL_DESC, "Binary Decision (Noul)"),
+        ("decision_choice", decision_choice, _CHOICE_DESC, "Categorical Decision (Choice)"),
+        ("decision_score", decision_score, _SCORE_DESC, "Rubric Decision (Score)"),
     ]
 
-    for primary_name, legacy_name, fn, desc, title in tool_specs:
+    for primary_name, fn, desc, title in tool_specs:
         server.add_tool(
             fn,
             name=primary_name,
@@ -600,14 +639,6 @@ def create_server(
             description=desc,
             meta=INLINE_UI_META,
         )
-        if include_legacy_aliases:
-            server.add_tool(
-                fn,
-                name=legacy_name,
-                title=title,
-                description=desc,
-                meta=INLINE_UI_META,
-            )
 
     # --- Entrypoint tool for Side Pane (aux_pane) & Sidebar Full Page (global) ---
     async def open_decisions_board(
@@ -677,7 +708,7 @@ def create_server(
     async def app_rerun_decision(
         state: str | dict[str, Any] | list[Any],
         questions: dict[str, dict[str, Any]],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         label: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, Any]:
@@ -716,9 +747,10 @@ def create_server(
         stored = store.save_run(
             tool_name="app_rerun_decision",
             kind=kind,
-            model=model,
+            model=eval_res["model"],
             latency_ms=eval_res["latency_ms"],
             input_tokens=eval_res["usage"]["input_tokens"],
+            input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
             questions=questions,
             answers=eval_res["answers"],
@@ -731,22 +763,26 @@ def create_server(
         state: str | dict[str, Any] | list[Any],
         questions: dict[str, dict[str, Any]],
         runs: int = 3,
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         label: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, Any]:
         if not questions:
             raise ToolError("At least one question is required.")
+        resolved_model = resolve_default_model(model)
         num_runs = max(2, min(int(runs), 7))
         started = time.perf_counter()
         per_run = await asyncio.gather(
             *[
-                _raw_evaluate(state=state, questions=questions, model=model, api_key=api_key)
+                _raw_evaluate(
+                    state=state, questions=questions, model=resolved_model, api_key=api_key
+                )
                 for _ in range(num_runs)
             ]
         )
         total_latency_ms = round((time.perf_counter() - started) * 1000, 1)
         total_input_tokens = sum(r["usage"]["input_tokens"] for r in per_run)
+        merged_modality_tokens = _merge_modality_tokens(list(per_run))
         aggregated = _aggregate_ensemble(questions, list(per_run))
 
         summary = (
@@ -756,9 +792,10 @@ def create_server(
         stored = store.save_run(
             tool_name="app_run_ensemble",
             kind="ensemble",
-            model=model,
+            model=resolved_model,
             latency_ms=total_latency_ms,
             input_tokens=total_input_tokens,
+            input_tokens_by_modality=merged_modality_tokens,
             state=state,
             questions=questions,
             answers=aggregated,
@@ -822,11 +859,6 @@ def main() -> None:
         help="Gemini API Key (defaults to GEMINI_API_KEY env variable or .env)",
     )
     parser.add_argument(
-        "--no-legacy-aliases",
-        action="store_true",
-        help="Register only decision_* tools without jev_* compatibility aliases.",
-    )
-    parser.add_argument(
         "--data-dir",
         default=None,
         help="Directory for SQLite history and presets (defaults to GEMINI_DECISIONS_DATA_DIR or ~/.local/share/gemini-decisions-mcp).",
@@ -840,7 +872,6 @@ def main() -> None:
 
     server = create_server(
         default_api_key=args.api_key,
-        include_legacy_aliases=not args.no_legacy_aliases,
         data_dir=args.data_dir,
         app_html_path=args.app_html,
     )

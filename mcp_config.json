@@ -20,7 +20,7 @@
         {
           "name": "GEMINI_API_KEY",
           "title": "Gemini API Key",
-          "description": "Google AI Studio API key for gemini-decision-1. Or enter 'dotenv' to load GEMINI_API_KEY from .env / ~/.gemini/config/.env.",
+          "description": "Google AI Studio API key for gemini-decision-2. Or enter 'dotenv' to load GEMINI_API_KEY from .env / ~/.gemini/config/.env.",
           "link": "https://aistudio.google.com/apikey"
         }
       ]

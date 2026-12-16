@@ -60,7 +60,7 @@ async def main() -> None:
     client = DecisionsClient()
     res = await client.create_decision(input_data=state, questions=questions)
 
-    print("=== Stage 1: Objective Scan (gemini-decision-1) ===")
+    print("=== Stage 1: Objective Scan (gemini-decision-2) ===")
     for q_id, q_cfg in questions.items():
         ans = format_answer(q_cfg["type"], res.answers[q_id])
         status = ""

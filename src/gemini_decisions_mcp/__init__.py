@@ -1,6 +1,12 @@
 """Gemini Decisions API MCP Server and client toolkit."""
 
-from .client import DecisionsClient, load_env_file, resolve_api_key
+from .client import (
+    DEFAULT_MODEL,
+    DecisionsClient,
+    load_env_file,
+    resolve_api_key,
+    resolve_default_model,
+)
 from .formatting import (
     format_answer,
     format_choice_answer,
@@ -15,6 +21,7 @@ from .ui_loader import APP_MIME_TYPE, APP_URI, load_app_html
 __all__ = [
     "APP_MIME_TYPE",
     "APP_URI",
+    "DEFAULT_MODEL",
     "STRICT_MIME_REGISTRY",
     "TEXT_EXTENSIONS",
     "DecisionStore",
@@ -32,4 +39,5 @@ __all__ = [
     "normalize_input_item",
     "resolve_api_key",
     "resolve_data_dir",
+    "resolve_default_model",
 ]

@@ -709,8 +709,14 @@ export const RunResultPanel: React.FC<RunResultPanelProps> = ({
     <div className="card">
       <div className="metrics-row">
         <span className="badge info">{run.kind.toUpperCase()}</span>
+        {run.model && <span className="badge mono">{run.model}</span>}
         <span className="metric-pill">
           {t(locale, 'inputTokens')}: <strong>{run.input_tokens.toLocaleString()}</strong>
+          {run.input_tokens_by_modality && run.input_tokens_by_modality.length > 0 && (
+            <span className="subtle mono" style={{ marginLeft: 4 }}>
+              ({run.input_tokens_by_modality.map((m) => `${m.modality} ${m.tokens.toLocaleString()}`).join(' · ')})
+            </span>
+          )}
         </span>
         <span className="metric-pill">
           {t(locale, 'outputTokens')}: <strong>0</strong>

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "gemini-decisions",
   "displayName": "Gemini Decisions",
-  "description": "System One calibrated decision engine powered by Google Gemini Decisions API (gemini-decision-1) with an interactive MCP App UI (inline cards, side-pane 2-stage audit board, and full-page history/experiment workbench).",
-  "version": "0.2.0",
+  "description": "System One calibrated decision engine powered by Google Gemini Decisions API (gemini-decision-2) with an interactive MCP App UI (inline cards, side-pane 2-stage audit board, and full-page history/experiment workbench).",
+  "version": "0.3.0",
   "logo": "assets/logo.svg",
   "license": "MIT",
   "keywords": [

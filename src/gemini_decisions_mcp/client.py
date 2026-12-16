@@ -105,8 +105,21 @@ def resolve_api_key(
     )
 
 
+DEFAULT_MODEL = "gemini-decision-2"
+
+
+def resolve_default_model(model: str | None = None) -> str:
+    """Resolve Decisions API model in precedence order: explicit arg, env, DEFAULT_MODEL."""
+    if model and model.strip():
+        return model.strip()
+    env_model = os.environ.get("GEMINI_DECISION_MODEL")
+    if env_model and not _is_unset_or_placeholder(env_model):
+        return env_model.strip()
+    return DEFAULT_MODEL
+
+
 class DecisionsClient:
-    """Async wrapper around the Google GenAI Decisions API (gemini-decision-1)."""
+    """Async wrapper around the Google GenAI Decisions API (gemini-decision-2)."""
 
     def __init__(self, default_api_key: str | None = None) -> None:
         self.default_api_key = default_api_key
@@ -125,15 +138,16 @@ class DecisionsClient:
         self,
         input_data: Any,
         questions: dict[str, Any],
-        model: str = "gemini-decision-1",
+        model: str | None = None,
         api_key: str | None = None,
     ) -> Any:
         """Execute a Decisions API evaluation via google-genai SDK."""
         client = self.get_client(api_key)
+        resolved_model = resolve_default_model(model)
 
         def _call_api() -> Any:
             return client.decisions.create(
-                model=model,
+                model=resolved_model,
                 input=input_data,
                 questions=questions,
             )

@@ -1,8 +1,14 @@
 export type DecisionKind = 'noul' | 'choice' | 'score' | 'evaluate' | 'ensemble';
 
+export interface ModalityTokenUsage {
+  modality: string;
+  tokens: number;
+}
+
 export interface UsageInfo {
   input_tokens: number;
   output_tokens: number;
+  input_tokens_by_modality?: ModalityTokenUsage[];
 }
 
 export interface NoulAnswer {
@@ -60,6 +66,7 @@ export interface SavedRun {
   model: string;
   latency_ms: number;
   input_tokens: number;
+  input_tokens_by_modality?: ModalityTokenUsage[];
   state_preview: string;
   file_paths: string[];
   summary_text: string;

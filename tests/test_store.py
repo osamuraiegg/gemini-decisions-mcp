@@ -49,9 +49,13 @@ def test_store_runs_and_presets_crud(tmp_path: Path) -> None:
     run1 = store.save_run(
         tool_name="decision_noul",
         kind="noul",
-        model="gemini-decision-1",
+        model="gemini-decision-2",
         latency_ms=150.5,
         input_tokens=300,
+        input_tokens_by_modality=[
+            {"modality": "text", "tokens": 200},
+            {"modality": "image", "tokens": 100},
+        ],
         state="git push --force",
         questions={"risk": {"type": "noul", "instructions": "High risk?"}},
         answers={"risk": {"probability": 0.91, "is_likely": True, "confidence": 0.91}},
@@ -60,7 +64,7 @@ def test_store_runs_and_presets_crud(tmp_path: Path) -> None:
     run2 = store.save_run(
         tool_name="decision_score",
         kind="score",
-        model="gemini-decision-1",
+        model="gemini-decision-2",
         latency_ms=250.5,
         input_tokens=500,
         state="def ok(): return 1",
@@ -73,6 +77,10 @@ def test_store_runs_and_presets_crud(tmp_path: Path) -> None:
     fetched = store.get_run(run1["id"])
     assert fetched is not None
     assert fetched["answers"]["risk"]["probability"] == 0.91
+    assert fetched["input_tokens_by_modality"] == [
+        {"modality": "text", "tokens": 200},
+        {"modality": "image", "tokens": 100},
+    ]
     assert store.get_latest_run()["id"] == run2["id"]
 
     listing = store.list_runs(limit=10, offset=0)
@@ -110,3 +118,42 @@ def test_store_runs_and_presets_crud(tmp_path: Path) -> None:
     assert updated["name"] == "My Audit v2"
     assert store.delete_preset(custom["id"]) is True
     assert store.delete_preset(BUILTIN_PRESETS[0]["id"]) is False
+
+
+def test_store_migrates_legacy_db_without_modality_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "history.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                model TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                state_preview TEXT NOT NULL,
+                file_paths_json TEXT NOT NULL,
+                questions_json TEXT NOT NULL,
+                answers_json TEXT NOT NULL,
+                summary_text TEXT NOT NULL,
+                label TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO runs VALUES (
+                'old1', '2026-11-15T00:00:00Z', 'decision_noul', 'noul', 'gemini-decision-1',
+                120.0, 50, 'hello', '[]', '{}', '{}', 'summary', NULL
+            )
+            """
+        )
+
+    store = DecisionStore(data_dir=tmp_path)
+    migrated = store.get_run("old1")
+    assert migrated is not None
+    assert migrated["input_tokens_by_modality"] == []

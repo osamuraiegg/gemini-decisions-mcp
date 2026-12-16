@@ -9,7 +9,12 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from gemini_decisions_mcp.client import DecisionsClient, resolve_api_key
+from gemini_decisions_mcp.client import (
+    DEFAULT_MODEL,
+    DecisionsClient,
+    resolve_api_key,
+    resolve_default_model,
+)
 from gemini_decisions_mcp.server import create_server
 from gemini_decisions_mcp.ui_loader import APP_MIME_TYPE, APP_URI
 
@@ -55,22 +60,26 @@ def test_resolve_api_key_missing_raises(monkeypatch: pytest.MonkeyPatch, tmp_pat
         resolve_api_key()
 
 
+def test_resolve_default_model_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GEMINI_DECISION_MODEL", raising=False)
+    assert resolve_default_model() == DEFAULT_MODEL == "gemini-decision-2"
+    assert resolve_default_model("custom-model") == "custom-model"
+
+    monkeypatch.setenv("GEMINI_DECISION_MODEL", "gemini-decision-next")
+    assert resolve_default_model() == "gemini-decision-next"
+    assert resolve_default_model("explicit-model") == "explicit-model"
+
+
 @pytest.mark.asyncio
 async def test_server_tool_registration_meta_and_resources(tmp_path: Path) -> None:
-    server_all = create_server(
-        default_api_key="dummy-key", include_legacy_aliases=True, data_dir=tmp_path
-    )
-    tools_list = await server_all.list_tools()
+    server = create_server(default_api_key="dummy-key", data_dir=tmp_path)
+    tools_list = await server.list_tools()
     tools_by_name = {tool.name: tool for tool in tools_list}
     assert set(tools_by_name.keys()) == {
         "decision_noul",
         "decision_choice",
         "decision_score",
         "decision_evaluate",
-        "jev_noul",
-        "jev_choice",
-        "jev_score",
-        "jev_evaluate",
         "open_decisions_board",
         *APP_ONLY_TOOLS,
     }
@@ -88,26 +97,12 @@ async def test_server_tool_registration_meta_and_resources(tmp_path: Path) -> No
         assert tools_by_name[app_tool].meta == {"ui": {"visibility": ["app"]}}
 
     # Verify UI resource
-    resources = await server_all.list_resources()
+    resources = await server.list_resources()
     assert any(str(r.uri) == APP_URI and r.mime_type == APP_MIME_TYPE for r in resources)
-    read_res = await server_all.read_resource(APP_URI)
+    read_res = await server.read_resource(APP_URI)
     assert len(read_res) == 1
     assert read_res[0].mime_type == APP_MIME_TYPE
     assert "<html" in str(read_res[0].content).lower()
-
-    # Legacy alias toggle
-    server_modern = create_server(
-        default_api_key="dummy-key", include_legacy_aliases=False, data_dir=tmp_path
-    )
-    tools_modern = {tool.name for tool in await server_modern.list_tools()}
-    assert tools_modern == {
-        "decision_noul",
-        "decision_choice",
-        "decision_score",
-        "decision_evaluate",
-        "open_decisions_board",
-        *APP_ONLY_TOOLS,
-    }
 
 
 @pytest.mark.asyncio
@@ -127,7 +122,13 @@ async def test_server_tool_execution_and_app_tools(tmp_path: Path) -> None:
                 probabilities={"1": 0.25, "2": 0.75},
             ),
         },
-        usage=SimpleNamespace(input_tokens=128),
+        usage=SimpleNamespace(
+            total_input_tokens=128,
+            input_tokens_by_modality=[
+                SimpleNamespace(modality="text", tokens=100),
+                SimpleNamespace(modality="image", tokens=28),
+            ],
+        ),
     )
 
     with patch.object(
@@ -154,10 +155,18 @@ async def test_server_tool_execution_and_app_tools(tmp_path: Path) -> None:
         payload = noul_res.structured_content
         assert payload["probability"] == 0.92
         assert payload["is_likely"] is True
-        assert payload["usage"] == {"input_tokens": 128, "output_tokens": 0}
+        assert payload["usage"] == {
+            "input_tokens": 128,
+            "output_tokens": 0,
+            "input_tokens_by_modality": [
+                {"modality": "text", "tokens": 100},
+                {"modality": "image", "tokens": 28},
+            ],
+        }
         assert isinstance(payload["latency_ms"], float)
         assert payload["latency_ms"] >= 0.0
-        assert payload["model"] == "gemini-decision-1"
+        assert payload["model"] == "gemini-decision-2"
+        assert "text:100, image:28" in payload["summary_text"]
         assert payload["view"] == "inline"
         assert payload["run_id"]
         # Verify shorthand true/false keys were normalized to API-required *_description keys
@@ -168,7 +177,7 @@ async def test_server_tool_execution_and_app_tools(tmp_path: Path) -> None:
         }
 
         eval_res = await server.call_tool(
-            "jev_evaluate",
+            "decision_evaluate",
             {
                 "state": "db timeout",
                 "questions": {
@@ -203,8 +212,13 @@ async def test_server_tool_execution_and_app_tools(tmp_path: Path) -> None:
         assert not ens_res.is_error
         ens_run = ens_res.structured_content["run"]
         assert ens_run["kind"] == "ensemble"
+        assert ens_run["model"] == "gemini-decision-2"
         assert ens_run["answers"]["noul"]["yes_votes"] == 3
         assert ens_run["answers"]["noul"]["mean_probability"] == 0.92
+        assert ens_run["input_tokens_by_modality"] == [
+            {"modality": "text", "tokens": 300},
+            {"modality": "image", "tokens": 84},
+        ]
 
         board_after = await server.call_tool("open_decisions_board", {})
         assert board_after.structured_content["stats"]["total_runs"] == 3

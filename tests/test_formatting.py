@@ -27,6 +27,15 @@ def test_format_noul_answer_from_object_and_dict() -> None:
     assert abs(res["confidence"] - 0.88) < 1e-9
 
 
+def test_format_noul_answer_full_zero_to_one_range() -> None:
+    # Gemini Decision 2 emits probabilities across the full [0, 1] range without [0.01, 0.99] clamping
+    for prob, expected_likely in ((0.0, False), (0.004, False), (0.997, True), (1.0, True)):
+        res = format_noul_answer({"noul": prob})
+        assert res["probability"] == prob
+        assert res["is_likely"] is expected_likely
+        assert abs(res["confidence"] - max(prob, 1.0 - prob)) < 1e-9
+
+
 def test_format_choice_answer() -> None:
     ans = SimpleNamespace(
         value="database",

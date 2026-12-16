@@ -55,6 +55,7 @@ STRICT_MIME_REGISTRY: dict[str, str] = {
     ".opus": "audio/opus",
     ".aiff": "audio/aiff",
     ".aif": "audio/aiff",
+    ".weba": "audio/webm",
     # Video
     ".mp4": "video/mp4",
     ".webm": "video/webm",
@@ -63,6 +64,7 @@ STRICT_MIME_REGISTRY: dict[str, str] = {
     ".wmv": "video/wmv",
     ".mpeg": "video/mpeg",
     ".mpg": "video/mpg",
+    ".flv": "video/x-flv",
     ".3gp": "video/3gpp",
 }
 
@@ -147,7 +149,15 @@ def normalize_input_item(item: Any) -> Any:
                         f"Missing or unknown MIME type for '{path}'. "
                         "Provide 'mime_type' explicitly or use a supported extension."
                     )
-                return _CONTENT_CLASS_BY_TYPE[item_type](data=path, mime_type=mime)
+                content_cls = _CONTENT_CLASS_BY_TYPE[item_type]
+                extra_kwargs: dict[str, Any] = {}
+                allowed_fields = getattr(content_cls, "model_fields", {})
+                for key, val in item.items():
+                    if key in ("type", "data", "mime_type") or val is None:
+                        continue
+                    if not allowed_fields or key in allowed_fields:
+                        extra_kwargs[key] = val
+                return content_cls(data=path, mime_type=mime, **extra_kwargs)
             return item
         if item_type == "text" and "text" in item:
             return item

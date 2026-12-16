@@ -5,18 +5,18 @@
 
 **English** | [日本語](./README.ja.md)
 
-An MCP (Model Context Protocol) server, interactive **Antigravity MCP App & Plugin**, Agent Skill (`/gemini-decisions`), and Python toolkit for **Google Gemini Decisions API (`gemini-decision-1`)** — built for ultra-low-latency, calibrated, **zero-output-token** multimodal judgments.
+An MCP (Model Context Protocol) server, interactive **Antigravity MCP App & Plugin**, Agent Skill (`/gemini-decisions`), and Python toolkit for **Google Gemini Decisions API (`gemini-decision-2`)** — built for ultra-low-latency, calibrated, **zero-output-token** multimodal judgments.
 
 ---
 
-## Why Gemini Decisions API (`gemini-decision-1`)?
+## Why Gemini Decisions API (`gemini-decision-2`)?
 
 Traditional generative LLMs are suboptimal for routing, classification, compliance gates, and rubric checks: they generate tokens sequentially (slow), incur output token fees, require fragile JSON parsing, and often emit poorly calibrated confidence scores.
 
-`gemini-decision-1` acts as a **System One** decision engine:
+`gemini-decision-2` acts as a **System One** decision engine:
 
-- **Zero Output Tokens (`output_tokens = 0`)**: Evaluates probabilities directly in a single forward pass with **$0 output token cost**.
-- **Ultra-Low Latency (~150–250 ms spec; ~180–400 ms from Japan)**: Measured at **186–218 ms median** in optimal Paid Tier 1 runs (typically **200–400 ms** depending on Google backend routing/load, with **~11 ms** local + edge RTT via HTTP keep-alive).
+- **Zero Output Tokens (`output_tokens = 0`)**: Evaluates probabilities directly in a single forward pass with **$0 output token cost** (`noul` spans the full `[0, 1]` range; `score` uses spread-aware `confidence`).
+- **Ultra-Low Latency & Frontier Accuracy (~120–170 ms spec; Artificial Analysis Decision Index 79)**: Scores hundreds of questions over shared multimodal context in milliseconds with persistent HTTP keep-alive.
 - **256K Shared Context (262,144 tokens)**: Feed entire source files, long PDF specs, or multi-file comparisons at once.
 - **Up to 1,000 Parallel Questions**: Evaluate `noul` (Yes/No), `choice` (2–255 options), and `score` (ordered rubric) simultaneously in one request.
 - **Full Multimodal Input with Strict MIME Dispatching**: Natively handles `.xlsx`, `.xls`, `.csv`, `.ods`, `.docx`, `.pptx`, `.pdf`, images, audio, and video without silent `application/octet-stream` degradation.
@@ -29,14 +29,14 @@ Traditional generative LLMs are suboptimal for routing, classification, complian
 | Resource | URL |
 | :--- | :--- |
 | **Gemini Decisions API Docs** | https://aistudio.google.com/docs/decisions-api |
-| **Gemini Decision 1 Model Spec (`gemini-decision-1`)** | https://aistudio.google.com/docs/models/gemini-decision-1 |
-| **Google Official Announcement Blog (Decisions API)** | https://blog.google/innovation-and-ai/technology/developers-tools/gemini-decisions-api/ |
+| **Gemini Decision 2 Model Spec (`gemini-decision-2`)** | https://aistudio.google.com/docs/models/gemini-decision-2 |
+| **Google Official Announcement Blog (Gemini Decision 2)** | https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-decision-2/ |
 | **Guide: Use Google AI Plan Credits in AI Studio** | https://aistudio.google.com/learn/use-google-ai-plan-credits-in-ai-studio |
 | **Google Blog: Developer Program & AI Studio Credits** | https://blog.google/innovation-and-ai/technology/developers-tools/google-cloud-credits-gdp-ai-studio/ |
 | **Google Developer Program — My Benefits** | https://me.developers.google.com/benefits |
 | **Google Developer Program Benefits Help** | https://developers.google.com/profile/help/benefits |
 | **Google AI Studio — API Keys** | https://aistudio.google.com/apikey |
-| **Google GenAI Python SDK (`google-genai>=3.2.0`)** | https://github.com/googleapis/python-genai |
+| **Google GenAI Python SDK (`google-genai>=3.10.0`)** | https://github.com/googleapis/python-genai |
 | **Antigravity — MCP Apps Docs** | https://antigravity.google/docs/mcp-apps/ |
 | **Antigravity Blog — MCP Apps in Antigravity** | https://antigravity.google/blog/mcp-apps-in-antigravity |
 | **Antigravity — Plugins Guide** | https://antigravity.google/docs/plugins/ |
@@ -50,7 +50,7 @@ Traditional generative LLMs are suboptimal for routing, classification, complian
 
 ## Google AI Pro ($10/mo Credit), Prepay Unlock & API Key Guide
 
-If you subscribe to **Google AI Pro**, you receive **$10/month in Google Cloud / AI Studio developer credits** — more than enough for roughly **100 million input tokens per month** on `gemini-decision-1` (since output tokens cost $0).
+If you subscribe to **Google AI Pro**, you receive **$10/month in Google Cloud / AI Studio developer credits** — more than enough for roughly **100 million input tokens per month** on `gemini-decision-2` ($0.10/1M input tokens, $0 output tokens; plus a no-cost tier in Google AI Studio for prototyping).
 
 Follow these steps to avoid the most common setup pitfalls:
 
@@ -62,7 +62,7 @@ Follow these steps to avoid the most common setup pitfalls:
 ### Step 2: Paid Tier 1 & the Prepay `$0` Lock Pitfall
 1. **Free Tier vs. Paid Tier 1 Latency**:
    - The Free Tier uses a shared queue and is prone to throttling and latency spikes.
-   - Upgrading the project to **Paid Tier 1** (by linking your Billing Account) avoids Free Tier throttling and achieves **~180–400 ms** end-to-end latency from Japan (186–218 ms median in optimal runs; higher when Google backend routing/load fluctuates).
+   - Upgrading the project to **Paid Tier 1** (by linking your Billing Account) avoids Free Tier throttling and achieves **~150–350 ms** end-to-end latency from Japan (181–221 ms median in baseline runs; varies with Google backend routing/load).
 2. **The Prepay `$0` Lock Trap (`402 RESOURCE_EXHAUSTED`)**:
    - Even when you have active Cloud Credits ($10/mo), Google AI Studio may temporarily reject API calls with `402 RESOURCE_EXHAUSTED` (`Your prepayment credits are depleted`) if your AI Studio **Prepay balance is $0 / ¥0**.
    - **How to unlock**: Make the minimum Prepay top-up (e.g., **$5** or **¥800**). Once unlocked, **your $10 monthly Google Cloud Credits are consumed first automatically**, leaving your prepaid top-up balance untouched until credits are exhausted.
@@ -101,7 +101,7 @@ flowchart TD
     end
 
     subgraph Google ["Google AI Studio (Paid Tier 1 / $10 AI Pro Credit)"]
-        API["Gemini Decisions API<br/>gemini-decision-1 (256K ctx / 0 output tokens)"]
+        API["Gemini Decisions API<br/>gemini-decision-2 (256K ctx / 0 output tokens)"]
     end
 
     User <--> Agent
@@ -116,14 +116,14 @@ flowchart TD
 
 ## MCP Tools
 
-Both primary (`decision_*`) and backward-compatible (`jev_*`) tool names are registered by default. Pass `--no-legacy-aliases` to register only `decision_*`.
+All tools default to `gemini-decision-2` (overridable via `GEMINI_DECISION_MODEL` or the per-call `model` parameter). Structured media dicts preserve `resolution` (`low` / `medium` / `high`, etc.) and PDF `processing` options, and responses include per-modality input token breakdowns (`usage.input_tokens_by_modality`).
 
-| Tool (Primary / Alias) | Primitive | Purpose & Return Value |
+| Tool | Primitive | Purpose & Return Value |
 | :--- | :--- | :--- |
-| **`decision_noul`** / `jev_noul` | Binary (Yes/No) | Returns calibrated `probability` (`0.0`–`1.0`), `is_likely`, `confidence`, `latency_ms`, and `usage` (`output_tokens: 0`). |
-| **`decision_choice`** / `jev_choice` | Multi-choice (2–255) | Selects best `choice`, `confidence`, full `probabilities` distribution, `latency_ms`, and `usage`. |
-| **`decision_score`** / `jev_score` | Ordered Rubric (2–255) | Returns weighted float `score`, `confidence`, `legend`, `probabilities`, `latency_ms`, and `usage`. |
-| **`decision_evaluate`** / `jev_evaluate` | Parallel Batch (up to 1,000) | Evaluates multiple typed questions over a shared multimodal `state` in one pass, returning `answers`, `latency_ms`, and `usage`. |
+| **`decision_noul`** | Binary (Yes/No) | Returns calibrated `probability` (full `0.0`–`1.0` range), `is_likely`, `confidence`, `latency_ms`, and `usage` (`output_tokens: 0`, `input_tokens_by_modality`). |
+| **`decision_choice`** | Multi-choice (2–255) | Selects best `choice`, `confidence`, full `probabilities` distribution, `latency_ms`, and `usage`. |
+| **`decision_score`** | Ordered Rubric (2–255) | Returns weighted float `score`, spread-aware `confidence`, `legend`, `probabilities`, `latency_ms`, and `usage`. |
+| **`decision_evaluate`** | Parallel Batch (up to 1,000) | Evaluates multiple typed questions over a shared multimodal `state` in one pass, returning `answers`, `latency_ms`, and `usage`. |
 | **`open_decisions_board`** | Interactive MCP App UI | Opens the Gemini Decisions Audit Board (`aux_pane` side pane) or full-page History & Experiment Workbench (`global` sidebar). All arguments optional. |
 
 All tools accept a file path, plain text, JSON dict, or mixed list of paths and strings in `state`. For `noul` questions, shorthand `criteria` keys (`true`/`false`, `yes`/`no`) are automatically normalized to the Decisions API's `true_description`/`false_description` fields.
@@ -170,7 +170,7 @@ This repository is structured directly as an **Antigravity Plugin** (`plugin.jso
 
 ## Strict MIME Engine (`STRICT_MIME_REGISTRY`)
 
-When sending Office documents or binary media to `gemini-decision-1`, ambiguous MIME types such as `application/octet-stream` can cause silent misclassifications without throwing an error.
+When sending Office documents or binary media to `gemini-decision-2`, ambiguous MIME types such as `application/octet-stream` can cause silent misclassifications without throwing an error.
 
 `mime.py` enforces exact MIME mappings by extension and rejects unknown binary formats with an explicit `ToolError`:
 
@@ -254,7 +254,7 @@ For non-Antigravity agents, you can also copy [skills/gemini-decisions/SKILL.md]
    ```text
    Use decision_noul to judge whether running `git push --force main` in production is dangerous, and show the returned probability, latency_ms, and output_tokens.
    ```
-   Expected result: Inline probability gauge card appears with `is_likely: true` (`probability` ~`0.99`), `output_tokens: 0`, and `latency_ms`.
+   Expected result: Inline probability gauge card appears with `is_likely: true` (`probability` >= `0.99`), `output_tokens: 0`, and `latency_ms`.
 
 2. **2-Stage Hybrid Specification Review using bundled fixtures (`decision_evaluate`)**:
    ```text
@@ -288,7 +288,7 @@ uv run --extra examples python examples/02_excel_audit.py
 
 ### 3. 2-Stage Hybrid Specification Review (Pattern G)
 Combines System One objectivity with System Two reasoning:
-- **Stage 1 (`gemini-decision-1`)**: Scans constants, API signatures, exceptions, and completeness in a single `decision_evaluate` pass.
+- **Stage 1 (`gemini-decision-2`)**: Scans constants, API signatures, exceptions, and completeness in a single `decision_evaluate` pass.
   - $P \ge 0.8$: `PASS`
   - $P \le 0.2$: Discrepancy (`FAIL`)
   - $0.2 < P < 0.8$: Ambiguity / Needs Review (`NEEDS_REVIEW`)
@@ -299,7 +299,7 @@ uv run python examples/03_spec_review_2stage.py
 ```
 
 ### 4. Multi-Question Safety Ensemble (`choice` + `noul` + `score`)
-Learned from autonomous Super Mario Bros. experiments ([fhshaik/typesafe-mario](https://github.com/fhshaik/typesafe-mario) adapted to `gemini-decision-1`):
+Learned from autonomous Super Mario Bros. experiments ([fhshaik/typesafe-mario](https://github.com/fhshaik/typesafe-mario) adapted to Gemini Decisions API):
 Evaluating a primary `choice` alongside an independent binary `noul` hazard check (`jump_needed`) and a `danger` `score` in a single request enables deterministic safety overrides when `jump_needed > 0.5` or `danger >= 1.0`.
 
 ```bash
@@ -308,25 +308,25 @@ uv run python examples/04_ensemble_safety_gate.py
 
 ---
 
-## Measured Benchmarks (Japan Network, Paid Tier 1)
+## Measured Benchmarks (`gemini-decision-2`, Japan Network, Paid Tier 1)
 
-### Optimal Runs (Baseline)
+### Baseline Runs
 | Workload | Samples | Median Latency | p95 Latency | Output Tokens |
 | :--- | :---: | :---: | :---: | :---: |
-| Short text / 1 question | 30 | **200 ms** | 316 ms | 0 |
-| Japanese conversation / 3 questions | 30 | **186 ms** | 229 ms | 0 |
-| 2,573-token history / 3 questions | 20 | **218 ms** | 333 ms | 0 |
+| Short text / 1 question (75 tokens) | 30 | **181 ms** | 268 ms | 0 |
+| Japanese conversation / 3 questions (241 tokens) | 30 | **184 ms** | 227 ms | 0 |
+| 3,795-token history / 3 questions | 20 | **221 ms** | 268 ms | 0 |
 
 ### Keep-Alive & Server-Side Processing (`Server-Timing`) Breakdown
 To isolate local/network overhead from Google's backend processing, 10 consecutive warm calls + a 5-vs-5 keep-alive test were measured using Google Front End's HTTP `Server-Timing` header (metric token `gfet4t7`):
 
 | Metric | Min | Median | Max | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **Network RTT + Local SDK** (Keep-Alive ON) | 10.2 ms | **11.3 ms** | 19.3 ms | Fresh TLS without keep-alive adds ~20–40 ms (`31.4–36.2 ms`) |
-| **Google Server-Side (`Server-Timing`)** | 238.0 ms | **371.5 ms** | 525.0 ms | Varies with Google backend routing & cluster load (~97% of total) |
-| **End-to-End Total** (10 warm calls) | 322.1 ms | **384.8 ms** | 535.7 ms | Keep-Alive median `374.2 ms` vs Fresh Conn `383.4 ms` (5-call check) |
+| **Network RTT + Local Overhead** (Keep-Alive ON) | 6.0 ms | **6.6 ms** | 7.1 ms | Fresh TLS without keep-alive adds ~20–24 ms (`26.4–30.0 ms`) |
+| **Google Server-Side (`Server-Timing`)** | 156.0 ms | **274.5 ms** | 340.0 ms | Varies with Google backend routing & cluster load (~97% of total) |
+| **End-to-End Total** (10 warm calls) | 162.1 ms | **280.8 ms** | 346.6 ms | Separate optimal warm run measured min `149.8 ms` / median `167.1 ms` |
 
-- **Takeaway**: `DecisionsClient` caches `genai.Client` per API key so the connection stays warm (`~11 ms` network+local overhead) while the MCP server is running (closing the host app closes the stdio server cleanly). Any fluctuation between ~200 ms and ~400+ ms reflects Google's per-request backend routing and serving load (`Server-Timing` duration).
+- **Takeaway**: `DecisionsClient` caches `genai.Client` per API key so the connection stays warm (`~6–10 ms` network+local overhead) while the MCP server is running (closing the host app closes the stdio server cleanly). Any fluctuation between ~150 ms and ~350 ms reflects Google's per-request backend routing and serving load (`Server-Timing` duration).
 
 ---
 

@@ -259,6 +259,7 @@ class DecisionStore:
                     model TEXT NOT NULL,
                     latency_ms REAL NOT NULL,
                     input_tokens INTEGER NOT NULL,
+                    input_tokens_by_modality_json TEXT NOT NULL DEFAULT '[]',
                     state_preview TEXT NOT NULL,
                     file_paths_json TEXT NOT NULL,
                     questions_json TEXT NOT NULL,
@@ -271,6 +272,13 @@ class DecisionStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC)"
             )
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            if "input_tokens_by_modality_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE runs ADD COLUMN input_tokens_by_modality_json TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_kind ON runs(kind)")
             conn.execute(
                 """
@@ -318,6 +326,9 @@ class DecisionStore:
             "model": row["model"],
             "latency_ms": float(row["latency_ms"]),
             "input_tokens": int(row["input_tokens"]),
+            "input_tokens_by_modality": json.loads(
+                row["input_tokens_by_modality_json"] or "[]"
+            ),
             "state_preview": row["state_preview"],
             "file_paths": json.loads(row["file_paths_json"]),
             "summary_text": row["summary_text"],
@@ -356,20 +367,22 @@ class DecisionStore:
         answers: dict[str, Any],
         summary_text: str,
         label: str | None = None,
+        input_tokens_by_modality: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Persist an evaluation run and return its stored record."""
         run_id = uuid.uuid4().hex[:12]
         created_at = _utc_now_iso()
         state_preview, file_paths = extract_state_metadata(state)
+        modality_usage = list(input_tokens_by_modality or [])
 
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO runs (
                     id, created_at, tool_name, kind, model, latency_ms, input_tokens,
-                    state_preview, file_paths_json, questions_json, answers_json,
-                    summary_text, label
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens_by_modality_json, state_preview, file_paths_json,
+                    questions_json, answers_json, summary_text, label
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -379,6 +392,7 @@ class DecisionStore:
                     model,
                     float(latency_ms),
                     int(input_tokens),
+                    json.dumps(modality_usage, ensure_ascii=False),
                     state_preview,
                     json.dumps(file_paths, ensure_ascii=False),
                     json.dumps(questions, ensure_ascii=False),
@@ -396,6 +410,7 @@ class DecisionStore:
             "model": model,
             "latency_ms": float(latency_ms),
             "input_tokens": int(input_tokens),
+            "input_tokens_by_modality": modality_usage,
             "state_preview": state_preview,
             "file_paths": file_paths,
             "questions": questions,

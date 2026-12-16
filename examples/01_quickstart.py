@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quickstart example: noul, choice, score, and evaluate with gemini-decision-1."""
+"""Quickstart example: noul, choice, score, and evaluate with gemini-decision-2."""
 
 from __future__ import annotations
 

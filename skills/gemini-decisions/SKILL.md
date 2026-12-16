@@ -1,13 +1,17 @@
 ---
 name: gemini-decisions
-description: Use this skill whenever making fast, objective, calibrated decisions, categorizations, risk evaluations, or probability estimates using the Google Gemini Decisions API (gemini-decision-1, gemini-decisions MCP). Applicable for task triaging, domain routing, pre-flight action risk checks, specification audits, Excel/data checks, and 2-stage hybrid specification reviews.
+description: Use this skill whenever making fast, objective, calibrated decisions, categorizations, risk evaluations, or probability estimates using the Google Gemini Decisions API (gemini-decision-2, gemini-decisions MCP). Applicable for task triaging, domain routing, pre-flight action risk checks, specification audits, Excel/data checks, and 2-stage hybrid specification reviews.
 ---
 
-# Gemini Decisions (Google Gemini Decisions API / gemini-decision-1)
+# Gemini Decisions (Google Gemini Decisions API / gemini-decision-2)
 
-This skill guides the agent in leveraging the **Google Gemini Decisions API (`gemini-decision-1`)** via the `gemini-decisions` MCP server to perform high-speed, calibrated, zero-output-token judgments.
+This skill guides the agent in leveraging the **Google Gemini Decisions API (`gemini-decision-2`)** via the `gemini-decisions` MCP server to perform high-speed, calibrated, zero-output-token judgments.
 
-Unlike generative LLMs that produce free-form text, `gemini-decision-1` evaluates a document, data sheet, or multimodal state against structured questions in a single forward pass, returning exact probability distributions and scores with ultra-low latency (~150-250ms official spec; ~180-400ms from Japan on Paid Tier 1). It supports up to **262,144 tokens (256K)** of shared context and can evaluate up to **1,000 independent questions** in parallel with **zero output token charges**.
+Unlike generative LLMs that produce free-form text, `gemini-decision-2` evaluates a document, data sheet, or multimodal state against structured questions in a single forward pass, returning exact probability distributions and scores with ultra-low latency (~120-170ms official spec). It supports up to **262,144 tokens (256K)** of shared context and can evaluate up to **1,000 independent questions** in parallel with **zero output token charges**.
+
+**Calibration Notes (`gemini-decision-2`)**:
+- `noul` probabilities cover the full **`[0, 1]`** range (including values `< 0.01` and `> 0.99`), with `confidence` up to `1.0`.
+- `score` uses **spread-aware `confidence`** reflecting how tightly probabilities cluster around `score` (not just `max(probabilities.values())`). Re-tune decision thresholds on representative examples when migrating from older models.
 
 Supported inputs include:
 - Plain text, source code diffs, logs, and JSON.
@@ -34,9 +38,9 @@ Activate this skill when:
 
 ## Exposed MCP Tools (`gemini-decisions`)
 
-All tools communicate with `gemini-decision-1` via the `gemini-decisions` MCP server. Both `decision_*` (primary) and `jev_*` (backward-compatible alias) tool names are available by default:
+All tools communicate with `gemini-decision-2` (overridable via `GEMINI_DECISION_MODEL` or the per-call `model` argument) via the `gemini-decisions` MCP server:
 
-### 1. `decision_noul` / `jev_noul` (Binary / Yes-No Probability)
+### 1. `decision_noul` (Binary / Yes-No Probability)
 Use for confidence gating and binary hypothesis checks. Returns a calibrated probability ($0.0 \le P \le 1.0$) and `is_likely` ($P \ge 0.5$).
 
 **When to call:**
@@ -52,7 +56,7 @@ Use for confidence gating and binary hypothesis checks. Returns a calibrated pro
 
 ---
 
-### 2. `decision_choice` / `jev_choice` (Categorical Classification)
+### 2. `decision_choice` (Categorical Classification)
 Selects one option from a defined set of 2 to 255 choices, returning the selected choice, confidence score, and full probability distribution.
 
 **When to call:**
@@ -67,7 +71,7 @@ Selects one option from a defined set of 2 to 255 choices, returning the selecte
 
 ---
 
-### 3. `decision_score` / `jev_score` (Rubric-based Rating)
+### 3. `decision_score` (Rubric-based Rating)
 Rates input along an ordered rubric of at least two descriptive levels. Returns a weighted float score and confidence.
 
 **When to call:**
@@ -82,7 +86,7 @@ Rates input along an ordered rubric of at least two descriptive levels. Returns 
 
 ---
 
-### 4. `decision_evaluate` / `jev_evaluate` (Parallel Multi-Question Evaluation)
+### 4. `decision_evaluate` (Parallel Multi-Question Evaluation)
 Evaluates up to 1,000 typed questions (`noul`, `choice`, `score`) simultaneously against the same state in a single round-trip.
 
 ### 5. `open_decisions_board` (Interactive MCP App UI)
@@ -132,8 +136,8 @@ Evaluate test execution logs or traces into `PASS` / `FAIL` / `NEEDS_REVIEW`:
 ---
 
 ### Pattern E: Multimodal Media Audit (PDF / Images / Audio / Video)
-Pass file paths directly into `state` (e.g., `state: "docs/spec.pdf"` or `state: ["screenshots/ui.png", "tokens.json"]`).
-The MCP server automatically detects MIME types and uploads binary data via Google GenAI SDK.
+Pass file paths directly into `state` (e.g., `state: "docs/spec.pdf"` or `state: ["screenshots/ui.png", "tokens.json"]`), or pass structured media dicts with `resolution` (`"low"`, `"medium"`, `"high"`; plus `"ultra_high"` for images) and PDF `processing` options (e.g., `{"type": "video", "data": "clip.mp4", "resolution": "low"}`).
+The MCP server automatically detects MIME types and uploads binary data via Google GenAI SDK, returning per-modality input token breakdowns (`usage.input_tokens_by_modality`).
 
 ---
 

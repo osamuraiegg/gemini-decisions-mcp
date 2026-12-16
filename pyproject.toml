@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gemini-decisions-mcp"
-version = "0.2.0"
-description = "MCP server, interactive MCP App UI, and System One plugin toolkit for Google Gemini Decisions API (gemini-decision-1) with strict multimodal MIME handling."
+version = "0.3.0"
+description = "MCP server, interactive MCP App UI, and System One plugin toolkit for Google Gemini Decisions API (gemini-decision-2) with strict multimodal MIME handling."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -15,7 +15,7 @@ authors = [
 keywords = [
   "mcp",
   "gemini",
-  "gemini-decision-1",
+  "gemini-decision-2",
   "decisions-api",
   "google-genai",
   "multimodal",
@@ -32,7 +32,7 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-  "google-genai>=3.2.0",
+  "google-genai>=3.10.0",
   "mcp>=2.0.0",
 ]
 
@@ -55,7 +55,7 @@ Homepage = "https://github.com/osamuraiegg/gemini-decisions-mcp"
 Repository = "https://github.com/osamuraiegg/gemini-decisions-mcp"
 Issues = "https://github.com/osamuraiegg/gemini-decisions-mcp/issues"
 Documentation = "https://aistudio.google.com/docs/decisions-api"
-ModelSpec = "https://aistudio.google.com/docs/models/gemini-decision-1"
+ModelSpec = "https://aistudio.google.com/docs/models/gemini-decision-2"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gemini_decisions_mcp"]

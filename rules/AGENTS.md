@@ -1,8 +1,8 @@
-# System One (Google Gemini Decisions API / gemini-decision-1) Decision Guidance
+# System One (Google Gemini Decisions API / gemini-decision-2) Decision Guidance
 
-The `gemini-decisions` plugin provides a high-speed, calibrated System One decision engine via the `gemini-decisions_decisions` MCP server powered by Google's `gemini-decision-1` model (supporting up to 256K tokens, zero output tokens, full multimodal input including Excel `.xlsx`, Word `.docx`, PowerPoint `.pptx`, PDF, images, audio, and video, plus an interactive MCP App UI).
+The `gemini-decisions` plugin provides a high-speed, calibrated System One decision engine via the `gemini-decisions_decisions` MCP server powered by Google's `gemini-decision-2` model (supporting up to 256K tokens, zero output tokens, full multimodal input including Excel `.xlsx`, Word `.docx`, PowerPoint `.pptx`, PDF, images, audio, and video, plus an interactive MCP App UI).
 
-Whenever you need fast, calibrated, objective decisions rather than generative text output, utilize the `gemini-decisions` tools (`decision_noul` / `jev_noul`, `decision_choice` / `jev_choice`, `decision_score` / `jev_score`, `decision_evaluate` / `jev_evaluate`, and `open_decisions_board`):
+Whenever you need fast, calibrated, objective decisions rather than generative text output, utilize the `gemini-decisions` tools (`decision_noul`, `decision_choice`, `decision_score`, `decision_evaluate`, and `open_decisions_board`):
 
 1. **Risk Gating (Action Check)**: Before executing potentially destructive shell commands, heavy refactorings, or migrations, evaluate the risk using `decision_noul` or the `gemini-decisions` skill.
 2. **Task Triaging & Routing**: When faced with complex bug reports, logs, or ambiguous multi-step tasks, classify the issue domain or choose the strategy using `decision_choice`.

@@ -1,8 +1,8 @@
 # Global Rules
 
-## System One (Google Gemini Decisions API / gemini-decision-1) Decision Guidance
+## System One (Google Gemini Decisions API / gemini-decision-2) Decision Guidance
 
-The environment provides a high-speed, calibrated System One decision engine via the `gemini-decisions` MCP server powered by Google's `gemini-decision-1` model (supporting up to 256K tokens, zero output tokens, and full multimodal input including Excel `.xlsx`, Word `.docx`, PowerPoint `.pptx`, PDF, images, audio, and video).
+The environment provides a high-speed, calibrated System One decision engine via the `gemini-decisions` MCP server powered by Google's `gemini-decision-2` model (supporting up to 256K tokens, zero output tokens, and full multimodal input including Excel `.xlsx`, Word `.docx`, PowerPoint `.pptx`, PDF, images, audio, and video).
 
 Whenever you need fast, calibrated, objective decisions rather than generative text output, utilize the `gemini-decisions` tools (`decision_noul`, `decision_choice`, `decision_score`, `decision_evaluate`):
 

@@ -328,7 +328,7 @@ Office 文書やメディアファイルを Decisions API に渡す際、MIME �
 - **ハイブリッド型リモート入力 & 大容量ファイルの自動アップロード**:
   - `files/<id>`（単独文字列、`{"type": "file", "name": "files/<id>"}`、または `{"type": "video", "uri": "files/<id>", "resolution": "low"}`）を渡すと `client.files.get()` で自動解決し、`PROCESSING` 中は `ACTIVE` になるまで待機します。
   - 公開 `https://` メディア URL は構造化メディア dict（例: `{"type": "image", "uri": "https://..."}`）でのみリモートメディアとして扱い、裸の `https://...` 文字列はテキストのまま維持します（フィッシング URL やログ判定での誤動作を防止）。非 HTTPS・埋込認証情報・localhost / プライベート IP はローカルで拒否し、署名付き URL のクエリは履歴保存時・UI 表示時に自動マスクします。
-  - `GEMINI_DECISION_MAX_INLINE_BYTES`（既定 20 MiB、base64 換算）を超えるローカルバイナリファイルは厳密な MIME 型を維持したまま Gemini Files API へ自動アップロードされ、API キー単位で分離されたプロセス内 SHA-256 キャッシュで再利用されます。評価ごとに即削除したい場合は `GEMINI_DECISION_DELETE_UPLOADED_FILES=true` を設定してください。
+  - `GEMINI_DECISION_MAX_INLINE_BYTES`（既定 20 MiB、base64 換算）を超えるローカルバイナリファイルは厳密な MIME 型を維持したまま Gemini Files API へ自動アップロードされ、API キー単位で分離された SQLite 永続化 SHA-256 キャッシュ（期限切れ自動パージ付き）で再起動後も再利用されます。評価ごとに即削除したい場合は `GEMINI_DECISION_DELETE_UPLOADED_FILES=true` を設定してください。
 - **オフライン `dry_run` プリフライト検証**: `decision_evaluate(..., dry_run=True)` を指定すると、API キー不要・ゼロ通信・SQLite 履歴保存なしで、質問の検証・正規化、MIME 判定、各入力の送信計画（`inline_text` / `inline_media` / `auto_upload` / `files_api_ref` / `remote_uri`）と予算チェック結果を確認できます。
 
 | 環境変数 | デフォルト | 用途 |

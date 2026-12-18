@@ -305,8 +305,11 @@ def create_server(
             "audit board, and sidebar history/experiment workbench)."
         ),
     )
-    decisions_client = DecisionsClient(default_api_key=default_api_key)
     store = DecisionStore(data_dir=data_dir)
+    decisions_client = DecisionsClient(
+        default_api_key=default_api_key,
+        upload_cache_store=store,
+    )
 
     def _ui_result(summary_text: str, payload: dict[str, Any]) -> CallToolResult:
         enriched = dict(payload)

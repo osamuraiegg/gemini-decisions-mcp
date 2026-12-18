@@ -469,6 +469,7 @@ class DecisionsClient:
         upload_timeout_seconds: float | None = None,
         delete_uploaded_files: bool | None = None,
         upload_poll_interval: float = DEFAULT_UPLOAD_POLL_INTERVAL,
+        upload_cache_store: Any | None = None,
     ) -> None:
         self.default_api_key = default_api_key
         if max_retries is None:
@@ -519,6 +520,7 @@ class DecisionsClient:
 
         self._clients: dict[str, genai.Client] = {}
         self._upload_cache: dict[tuple[str, str, str], _CachedUploadedFile] = {}
+        self.upload_cache_store = upload_cache_store
 
     def get_client(self, api_key: str | None = None) -> genai.Client:
         """Return a cached GenAI v1beta client for the resolved API key (HTTP keep-alive)."""
@@ -764,6 +766,13 @@ class DecisionsClient:
         stale_keys = [k for k, entry in self._upload_cache.items() if entry.name == file_name]
         for key in stale_keys:
             self._upload_cache.pop(key, None)
+        if self.upload_cache_store is not None:
+            try:
+                self.upload_cache_store.delete_uploaded_file_by_name(file_name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to evict persisted upload cache entry '%s': %s", file_name, exc
+                )
 
     async def upload_file_with_cache(
         self,
@@ -792,6 +801,33 @@ class DecisionsClient:
                     )
                     return cached.name, cached.uri, cached.mime_type, True
                 self._upload_cache.pop(cache_key, None)
+
+            if self.upload_cache_store is not None:
+                try:
+                    persisted = await asyncio.to_thread(
+                        self.upload_cache_store.get_uploaded_file,
+                        sha256,
+                        mime_type,
+                        key_fp,
+                        min_valid_until=time.time() + _CACHE_EXPIRY_BUFFER_SECONDS,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to read persisted upload cache: %s", exc)
+                    persisted = None
+                if persisted is not None:
+                    entry = _CachedUploadedFile(
+                        name=persisted["name"],
+                        uri=persisted["uri"],
+                        mime_type=persisted["mime_type"],
+                        expires_at=float(persisted["expires_at"]),
+                    )
+                    self._upload_cache[cache_key] = entry
+                    logger.info(
+                        "Reusing SQLite-persisted Gemini Files API upload '%s' for '%s'",
+                        entry.name,
+                        path.name,
+                    )
+                    return entry.name, entry.uri, entry.mime_type, True
 
         client = self.get_client(resolved_key)
         try:
@@ -826,6 +862,19 @@ class DecisionsClient:
                 mime_type=resolved_mime,
                 expires_at=expires_at,
             )
+            if self.upload_cache_store is not None:
+                try:
+                    await asyncio.to_thread(
+                        self.upload_cache_store.put_uploaded_file,
+                        sha256=sha256,
+                        mime_type=mime_type,
+                        api_key_fp=key_fp,
+                        file_name=uploaded_name,
+                        uri=uri.strip(),
+                        expires_at=expires_at,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to persist upload cache entry: %s", exc)
 
         return uploaded_name, uri.strip(), resolved_mime, False
 

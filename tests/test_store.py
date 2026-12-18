@@ -221,3 +221,72 @@ def test_store_persists_ui_locale_settings(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported ui_locale"):
         reopened.set_ui_locale("fr")
+
+
+def test_store_uploaded_files_cache_auto_purge_and_eviction(tmp_path: Path) -> None:
+    import sqlite3
+    import time
+
+    store = DecisionStore(data_dir=tmp_path)
+    now = time.time()
+
+    # Insert one expired row and one valid row directly / via API
+    store.put_uploaded_file(
+        sha256="expired_hash",
+        mime_type="video/mp4",
+        api_key_fp="fp1",
+        file_name="files/old_exp",
+        uri="https://generativelanguage.googleapis.com/v1beta/files/old_exp",
+        expires_at=now - 10.0,
+    )
+    store.put_uploaded_file(
+        sha256="valid_hash",
+        mime_type="video/mp4",
+        api_key_fp="fp1",
+        file_name="files/live_1",
+        uri="https://generativelanguage.googleapis.com/v1beta/files/live_1",
+        expires_at=now + 3600.0,
+    )
+
+    # put_uploaded_file auto-purged the expired row
+    with sqlite3.connect(store.db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM uploaded_files").fetchone()[0]
+    assert count == 1
+
+    hit = store.get_uploaded_file("valid_hash", "video/mp4", "fp1")
+    assert hit is not None
+    assert hit["name"] == "files/live_1"
+
+    # clear_runs() must remain independent and keep upload cache intact
+    store.clear_runs()
+    assert store.get_uploaded_file("valid_hash", "video/mp4", "fp1") is not None
+
+    # min_valid_until safety margin rejects near-expiry entries and removes them
+    assert (
+        store.get_uploaded_file("valid_hash", "video/mp4", "fp1", min_valid_until=now + 7200.0)
+        is None
+    )
+    with sqlite3.connect(store.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM uploaded_files").fetchone()[0] == 0
+
+    # Evict by file_name and startup auto-purge
+    store.put_uploaded_file(
+        sha256="h2",
+        mime_type="application/pdf",
+        api_key_fp="fp1",
+        file_name="files/live_2",
+        uri="https://generativelanguage.googleapis.com/v1beta/files/live_2",
+        expires_at=now + 3600.0,
+    )
+    assert store.delete_uploaded_file_by_name("files/live_2") == 1
+    assert store.get_uploaded_file("h2", "application/pdf", "fp1") is None
+
+    # Inject expired row manually and verify reopening DecisionStore auto-purges it
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "INSERT INTO uploaded_files VALUES ('h3', 'video/mp4', 'fp1', 'files/exp3', 'https://u', ?, '2026-01-01T00:00:00+00:00')",
+            (now - 5.0,),
+        )
+    reopened = DecisionStore(data_dir=tmp_path)
+    with sqlite3.connect(reopened.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM uploaded_files").fetchone()[0] == 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -439,6 +440,27 @@ class DecisionStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS uploaded_files (
+                    sha256 TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    api_key_fp TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    uri TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (sha256, mime_type, api_key_fp)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploaded_files_expires_at ON uploaded_files(expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploaded_files_name ON uploaded_files(file_name)"
+            )
+            conn.execute("DELETE FROM uploaded_files WHERE expires_at <= ?", (time.time(),))
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS presets (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -755,3 +777,85 @@ class DecisionStore:
                 f"Unsupported ui_locale {locale!r}. Expected one of: {sorted(VALID_UI_LOCALES)}."
             )
         return self.set_setting("ui_locale", cleaned)
+
+    def purge_expired_uploads(self, now_epoch: float | None = None) -> int:
+        """Delete expired Gemini Files API upload cache rows and return count removed."""
+        cutoff = time.time() if now_epoch is None else float(now_epoch)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM uploaded_files WHERE expires_at <= ?", (cutoff,))
+            return cur.rowcount
+
+    def get_uploaded_file(
+        self,
+        sha256: str,
+        mime_type: str,
+        api_key_fp: str,
+        *,
+        min_valid_until: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Look up a non-expired cached Files API upload after purging expired rows."""
+        now_epoch = time.time()
+        threshold = now_epoch if min_valid_until is None else float(min_valid_until)
+        with self._connect() as conn:
+            conn.execute("DELETE FROM uploaded_files WHERE expires_at <= ?", (now_epoch,))
+            row = conn.execute(
+                """
+                SELECT file_name, uri, mime_type, expires_at
+                FROM uploaded_files
+                WHERE sha256 = ? AND mime_type = ? AND api_key_fp = ?
+                """,
+                (sha256, mime_type, api_key_fp),
+            ).fetchone()
+            if row is None:
+                return None
+            expires_at = float(row["expires_at"])
+            if expires_at <= threshold:
+                conn.execute(
+                    """
+                    DELETE FROM uploaded_files
+                    WHERE sha256 = ? AND mime_type = ? AND api_key_fp = ?
+                    """,
+                    (sha256, mime_type, api_key_fp),
+                )
+                return None
+            return {
+                "name": str(row["file_name"]),
+                "uri": str(row["uri"]),
+                "mime_type": str(row["mime_type"]),
+                "expires_at": expires_at,
+            }
+
+    def put_uploaded_file(
+        self,
+        *,
+        sha256: str,
+        mime_type: str,
+        api_key_fp: str,
+        file_name: str,
+        uri: str,
+        expires_at: float,
+    ) -> None:
+        """Persist a Files API upload cache entry while auto-purging expired rows."""
+        now_epoch = time.time()
+        now_iso = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM uploaded_files WHERE expires_at <= ?", (now_epoch,))
+            conn.execute(
+                """
+                INSERT INTO uploaded_files (
+                    sha256, mime_type, api_key_fp, file_name, uri, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha256, mime_type, api_key_fp) DO UPDATE SET
+                    file_name = excluded.file_name,
+                    uri = excluded.uri,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at
+                """,
+                (sha256, mime_type, api_key_fp, file_name, uri, float(expires_at), now_iso),
+            )
+
+    def delete_uploaded_file_by_name(self, file_name: str) -> int:
+        """Evict any persisted Files API cache rows matching file_name."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM uploaded_files WHERE file_name = ?", (file_name,))
+            return cur.rowcount

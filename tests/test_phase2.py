@@ -466,3 +466,93 @@ async def test_files_api_processing_timeout_expired_cache_and_upload_env_config(
     assert name2 == "files/fresh" and cached2 is False
     assert len(fake_files.upload_calls) == 2
 
+
+@pytest.mark.asyncio
+async def test_auto_upload_persists_sha256_cache_in_sqlite_across_server_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_DECISION_MAX_INLINE_BYTES", "500")
+    monkeypatch.setenv("GEMINI_DECISION_AUTO_UPLOAD", "true")
+    monkeypatch.setenv("GEMINI_DECISION_DELETE_UPLOADED_FILES", "false")
+
+    big_video = tmp_path / "demo.mp4"
+    big_video.write_bytes(b"ftypmp42" + b"v" * 700)
+    data_dir = tmp_path / "shared-data"
+
+    fake_files = _FakeFilesAPI()
+    fail_once_stale = {"enabled": False}
+
+    def _fake_create(**kwargs: Any) -> Any:
+        if fail_once_stale["enabled"]:
+            fail_once_stale["enabled"] = False
+            raise RuntimeError("404 NOT_FOUND: files/up_1 expired")
+        return _fake_noul_response(prob=0.93)
+
+    fake_sdk_client = SimpleNamespace(
+        files=fake_files,
+        decisions=SimpleNamespace(create=_fake_create),
+    )
+    monkeypatch.setattr("gemini_decisions_mcp.client.genai.Client", lambda **kw: fake_sdk_client)
+
+    # Server #1 uploads once and persists cache entry to SQLite
+    server1 = create_server(default_api_key="key-shared", data_dir=data_dir)
+    r1 = (
+        await server1.call_tool(
+            "decision_noul",
+            {"state": str(big_video), "instructions": "Has alert?", "question_id": "q1"},
+        )
+    ).structured_content
+    assert len(fake_files.upload_calls) == 1
+    assert r1["transport"]["auto_uploaded"][0]["file_name"] == "files/up_1"
+    assert r1["transport"]["auto_uploaded"][0]["cached"] is False
+
+    # Server #2 (fresh process/memory, same data_dir) reuses SQLite cache without uploading
+    server2 = create_server(default_api_key="key-shared", data_dir=data_dir)
+    r2 = (
+        await server2.call_tool(
+            "decision_noul",
+            {"state": str(big_video), "instructions": "Still has alert?", "question_id": "q1"},
+        )
+    ).structured_content
+    assert len(fake_files.upload_calls) == 1
+    assert r2["transport"]["auto_uploaded"][0]["file_name"] == "files/up_1"
+    assert r2["transport"]["auto_uploaded"][0]["cached"] is True
+
+    # Clearing run history does not clear the persisted upload cache
+    await server2.call_tool("app_clear_runs", {})
+    server3 = create_server(default_api_key="key-shared", data_dir=data_dir)
+    r3 = (
+        await server3.call_tool(
+            "decision_noul",
+            {"state": str(big_video), "instructions": "After clear runs?", "question_id": "q1"},
+        )
+    ).structured_content
+    assert len(fake_files.upload_calls) == 1
+    assert r3["transport"]["auto_uploaded"][0]["cached"] is True
+
+    # Server #4 hits a stale 404 -> evicts SQLite row, re-uploads once (files/up_2), updates SQLite
+    fail_once_stale["enabled"] = True
+    server4 = create_server(default_api_key="key-shared", data_dir=data_dir)
+    r4 = (
+        await server4.call_tool(
+            "decision_noul",
+            {"state": str(big_video), "instructions": "Recover stale SQLite?", "question_id": "q1"},
+        )
+    ).structured_content
+    assert len(fake_files.upload_calls) == 2
+    assert r4["transport"]["auto_uploaded"][0]["file_name"] == "files/up_2"
+    assert r4["transport"]["auto_uploaded"][0]["cached"] is False
+
+    # Server #5 picks up the newly persisted files/up_2 without uploading
+    server5 = create_server(default_api_key="key-shared", data_dir=data_dir)
+    r5 = (
+        await server5.call_tool(
+            "decision_noul",
+            {"state": str(big_video), "instructions": "Reuse refreshed cache?", "question_id": "q1"},
+        )
+    ).structured_content
+    assert len(fake_files.upload_calls) == 2
+    assert r5["transport"]["auto_uploaded"][0]["file_name"] == "files/up_2"
+    assert r5["transport"]["auto_uploaded"][0]["cached"] is True
+
+

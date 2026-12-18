@@ -1,8 +1,36 @@
 export type Locale = 'ja' | 'en';
+export type LocalePreference = 'auto' | Locale;
+
+const LOCALE_STORAGE_KEY = 'gemini_decisions_ui_locale';
 
 export function detectLocale(hostLocale?: string): Locale {
   const raw = (hostLocale || navigator.language || 'en').toLowerCase();
   return raw.startsWith('ja') ? 'ja' : 'en';
+}
+
+export function normalizeLocalePref(raw: unknown): LocalePreference | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === 'auto' || cleaned === 'ja' || cleaned === 'en') {
+    return cleaned;
+  }
+  return null;
+}
+
+export function readStoredLocalePref(): LocalePreference | null {
+  try {
+    return normalizeLocalePref(window.localStorage.getItem(LOCALE_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredLocalePref(pref: LocalePreference): void {
+  try {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, pref);
+  } catch {
+    // Sandboxed iframes with opaque origins may disallow localStorage.
+  }
 }
 
 const DICT = {
@@ -113,6 +141,7 @@ const DICT = {
     inlineBudgetLabel: 'インライン予算',
     plannedQuestions: '検証済み質問',
     plannedItems: '入力送信計画',
+    languageLabel: '表示言語',
   },
   en: {
     appTitle: 'Gemini Decisions',
@@ -221,6 +250,7 @@ const DICT = {
     inlineBudgetLabel: 'Inline Budget',
     plannedQuestions: 'Validated Questions',
     plannedItems: 'Input Transport Plan',
+    languageLabel: 'Display Language',
   },
 } as const;
 

@@ -198,3 +198,26 @@ def test_extract_state_metadata_redacts_signed_urls_and_handles_remote_refs() ->
     assert "Bearer [REDACTED]" in long_preview
     assert "[auto_upload: huge.mp4 -> files/up999]" in long_preview
     assert len(long_preview) <= 160
+
+
+def test_store_persists_ui_locale_settings(tmp_path: Path) -> None:
+    import pytest
+
+    store = DecisionStore(data_dir=tmp_path)
+    assert store.get_ui_locale() == "auto"
+
+    assert store.set_ui_locale("ja") == "ja"
+    assert store.get_ui_locale() == "ja"
+
+    # Re-open from disk to confirm SQLite persistence across restarts
+    reopened = DecisionStore(data_dir=tmp_path)
+    assert reopened.get_ui_locale() == "ja"
+
+    assert reopened.set_ui_locale("EN") == "en"
+    assert reopened.get_ui_locale() == "en"
+
+    assert reopened.set_ui_locale("auto") == "auto"
+    assert reopened.get_ui_locale() == "auto"
+
+    with pytest.raises(ValueError, match="Unsupported ui_locale"):
+        reopened.set_ui_locale("fr")

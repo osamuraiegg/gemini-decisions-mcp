@@ -167,6 +167,7 @@ export interface InlineToolPayload {
   question_count?: number;
   input_plan?: InputPlanInfo;
   transport?: TransportInfo;
+  ui_locale?: 'auto' | 'ja' | 'en';
 }
 
 export interface BoardToolPayload {
@@ -177,6 +178,7 @@ export interface BoardToolPayload {
   total_runs: number;
   stats: RunStats;
   presets: PresetItem[];
+  ui_locale?: 'auto' | 'ja' | 'en';
 }
 
 export type ToolPayload = InlineToolPayload | BoardToolPayload;

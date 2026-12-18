@@ -34,6 +34,8 @@ APP_ONLY_TOOLS = {
     "app_list_presets",
     "app_save_preset",
     "app_delete_preset",
+    "app_get_settings",
+    "app_set_ui_locale",
 }
 
 
@@ -625,3 +627,38 @@ def test_decisions_client_env_var_configuration(monkeypatch: pytest.MonkeyPatch)
     assert dc.max_retries == 4
     assert dc.timeout_seconds == 22.5
     assert dc.retry_connection_errors is False
+
+
+@pytest.mark.asyncio
+async def test_server_ui_locale_settings_persistence_and_payload_injection(tmp_path: Path) -> None:
+    server = create_server(default_api_key="dummy", data_dir=tmp_path)
+
+    # Default is auto across app_get_settings, board, and dry_run inline payload
+    settings_default = await server.call_tool("app_get_settings", {})
+    assert settings_default.structured_content == {"ui_locale": "auto"}
+
+    board_default = await server.call_tool("open_decisions_board", {})
+    assert board_default.structured_content["ui_locale"] == "auto"
+
+    # Update preference to Japanese
+    saved_ja = await server.call_tool("app_set_ui_locale", {"locale": "ja"})
+    assert saved_ja.structured_content == {"ui_locale": "ja"}
+
+    # New server instance pointing at same data_dir remembers 'ja'
+    restarted = create_server(default_api_key="dummy", data_dir=tmp_path)
+    board_after = await restarted.call_tool("open_decisions_board", {})
+    assert board_after.structured_content["ui_locale"] == "ja"
+
+    dry_res = await restarted.call_tool(
+        "decision_evaluate",
+        {
+            "state": "check",
+            "questions": {"q1": {"type": "noul", "instructions": "Valid?"}},
+            "dry_run": True,
+        },
+    )
+    assert dry_res.structured_content["ui_locale"] == "ja"
+
+    # Invalid locale raises ToolError
+    with pytest.raises(ToolError, match="Unsupported ui_locale"):
+        await restarted.call_tool("app_set_ui_locale", {"locale": "de"})

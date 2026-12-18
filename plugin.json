@@ -3,7 +3,7 @@
   "name": "gemini-decisions",
   "displayName": "Gemini Decisions",
   "description": "System One calibrated decision engine powered by Google Gemini Decisions API (gemini-decision-2) with an interactive MCP App UI (inline cards, side-pane 2-stage audit board, and full-page history/experiment workbench).",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "logo": "assets/logo.svg",
   "license": "MIT",
   "keywords": [

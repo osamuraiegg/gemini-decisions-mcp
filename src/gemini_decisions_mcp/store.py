@@ -16,6 +16,8 @@ from .mime import FILES_API_NAME_RE, extract_files_api_name
 from .validation import sanitize_text_secrets, sanitize_url_for_display
 
 MAX_PREVIEW_CHARS = 4096
+DEFAULT_UI_LOCALE = "auto"
+VALID_UI_LOCALES = frozenset({"auto", "ja", "en"})
 
 BUILTIN_PRESETS: list[dict[str, Any]] = [
     {
@@ -428,6 +430,15 @@ class DecisionStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_kind ON runs(kind)")
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS presets (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -712,3 +723,35 @@ class DecisionStore:
                 "DELETE FROM presets WHERE id = ? AND is_builtin = 0", (preset_id,)
             )
             return cur.rowcount > 0
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row is not None else default
+
+    def set_setting(self, key: str, value: str) -> str:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+        return value
+
+    def get_ui_locale(self) -> str:
+        val = (self.get_setting("ui_locale", DEFAULT_UI_LOCALE) or DEFAULT_UI_LOCALE).strip().lower()
+        return val if val in VALID_UI_LOCALES else DEFAULT_UI_LOCALE
+
+    def set_ui_locale(self, locale: str) -> str:
+        cleaned = (locale or "").strip().lower()
+        if cleaned not in VALID_UI_LOCALES:
+            raise ValueError(
+                f"Unsupported ui_locale {locale!r}. Expected one of: {sorted(VALID_UI_LOCALES)}."
+            )
+        return self.set_setting("ui_locale", cleaned)

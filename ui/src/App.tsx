@@ -5,7 +5,15 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
-import { detectLocale, Locale, t } from './i18n';
+import {
+  detectLocale,
+  Locale,
+  LocalePreference,
+  normalizeLocalePref,
+  readStoredLocalePref,
+  t,
+  writeStoredLocalePref,
+} from './i18n';
 import {
   BoardToolPayload,
   DecisionKind,
@@ -121,7 +129,13 @@ function inlinePayloadToRun(p: InlineToolPayload): SavedRun {
 
 export const App: React.FC = () => {
   const appRef = useRef<McpApp | null>(null);
-  const [locale, setLocale] = useState<Locale>(() => detectLocale());
+  const userChangedLocaleRef = useRef(false);
+  const [localePref, setLocalePref] = useState<LocalePreference>(
+    () => readStoredLocalePref() || 'auto',
+  );
+  const [hostLocale, setHostLocale] = useState<string | undefined>(undefined);
+  const resolvedAutoLocale = detectLocale(hostLocale);
+  const locale: Locale = localePref === 'auto' ? resolvedAutoLocale : localePref;
   const [caps, setCaps] = useState<HostCaps>({
     serverTools: false,
     message: false,
@@ -160,6 +174,11 @@ export const App: React.FC = () => {
 
   const applyToolPayload = useCallback((raw: ToolPayload) => {
     setIsEvaluating(false);
+    const serverPref = normalizeLocalePref(raw.ui_locale);
+    if (serverPref && !userChangedLocaleRef.current) {
+      setLocalePref(serverPref);
+      writeStoredLocalePref(serverPref);
+    }
     if (raw.view === 'board') {
       const board = raw as BoardToolPayload;
       setMode('board');
@@ -212,7 +231,7 @@ export const App: React.FC = () => {
       if (!alive) return;
       if (ctx.theme) applyDocumentTheme(ctx.theme);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-      if (ctx.locale) setLocale(detectLocale(ctx.locale));
+      if (ctx.locale) setHostLocale(ctx.locale);
     };
 
     void (async () => {
@@ -222,15 +241,34 @@ export const App: React.FC = () => {
         const ctx = app.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-        if (ctx?.locale) setLocale(detectLocale(ctx.locale));
+        if (ctx?.locale) setHostLocale(ctx.locale);
 
         const hostCaps = app.getHostCapabilities();
+        const canCallServerTools = Boolean(hostCaps?.serverTools);
         setCaps({
-          serverTools: Boolean(hostCaps?.serverTools),
+          serverTools: canCallServerTools,
           message: Boolean(hostCaps?.message),
           updateModelContext: Boolean(hostCaps?.updateModelContext),
           openLinks: Boolean(hostCaps?.openLinks),
         });
+
+        if (canCallServerTools && !userChangedLocaleRef.current) {
+          try {
+            const settingsRes = await app.callServerTool({
+              name: 'app_get_settings',
+              arguments: {},
+            });
+            if (!alive || userChangedLocaleRef.current || settingsRes.isError) return;
+            const settingsPayload = extractPayload(settingsRes);
+            const persisted = normalizeLocalePref(settingsPayload?.ui_locale);
+            if (persisted) {
+              setLocalePref(persisted);
+              writeStoredLocalePref(persisted);
+            }
+          } catch {
+            // Non-fatal: fall back to payload ui_locale / localStorage / auto.
+          }
+        }
       } catch (err) {
         if (!alive) return;
         showToast(err instanceof Error ? err.message : String(err), true);
@@ -462,6 +500,21 @@ export const App: React.FC = () => {
     [callTool, showToast],
   );
 
+  const handleChangeLocalePref = useCallback(
+    async (next: LocalePreference) => {
+      userChangedLocaleRef.current = true;
+      setLocalePref(next);
+      writeStoredLocalePref(next);
+      if (!caps.serverTools) return;
+      try {
+        await callTool('app_set_ui_locale', { locale: next });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [callTool, caps.serverTools, showToast],
+  );
+
   const isGlobalSurface = mode === 'board' && !caps.message;
   const shellClass = mode === 'inline' ? 'app-shell inline' : isGlobalSurface ? 'app-shell fullpage' : 'app-shell';
 
@@ -491,13 +544,23 @@ export const App: React.FC = () => {
               ↻ {t(locale, 'refresh')}
             </button>
           )}
-          <button
-            type="button"
+          <select
+            aria-label={t(locale, 'languageLabel')}
+            title={t(locale, 'languageLabel')}
             className="btn sm"
-            onClick={() => setLocale((l) => (l === 'ja' ? 'en' : 'ja'))}
+            style={{ width: 'auto', paddingRight: 22 }}
+            value={localePref}
+            onChange={(e) => {
+              const next = normalizeLocalePref(e.target.value);
+              if (next) void handleChangeLocalePref(next);
+            }}
           >
-            {locale === 'ja' ? 'EN' : '日本語'}
-          </button>
+            <option value="auto">
+              Auto ({resolvedAutoLocale === 'ja' ? '日本語' : 'EN'})
+            </option>
+            <option value="ja">日本語</option>
+            <option value="en">English</option>
+          </select>
         </div>
       </div>
 

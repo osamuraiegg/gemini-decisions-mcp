@@ -308,6 +308,11 @@ def create_server(
     decisions_client = DecisionsClient(default_api_key=default_api_key)
     store = DecisionStore(data_dir=data_dir)
 
+    def _ui_result(summary_text: str, payload: dict[str, Any]) -> CallToolResult:
+        enriched = dict(payload)
+        enriched.setdefault("ui_locale", store.get_ui_locale())
+        return _tool_result(summary_text, enriched)
+
     @server.resource(
         APP_URI,
         name="Gemini Decisions App",
@@ -453,7 +458,7 @@ def create_server(
                 "file_paths": file_paths,
                 "summary_text": summary,
             }
-            return _tool_result(summary, payload)
+            return _ui_result(summary, payload)
 
         eval_res = await _raw_evaluate(
             state=state,
@@ -495,7 +500,7 @@ def create_server(
         }
         if eval_res["transport"] is not None:
             payload["transport"] = eval_res["transport"]
-        return _tool_result(summary, payload)
+        return _ui_result(summary, payload)
 
     async def _handle_noul(
         state: str | dict[str, Any] | list[Any],
@@ -555,7 +560,7 @@ def create_server(
         }
         if eval_res["transport"] is not None:
             payload["transport"] = eval_res["transport"]
-        return _tool_result(summary, payload)
+        return _ui_result(summary, payload)
 
     async def _handle_choice(
         state: str | dict[str, Any] | list[Any],
@@ -613,7 +618,7 @@ def create_server(
         }
         if eval_res["transport"] is not None:
             payload["transport"] = eval_res["transport"]
-        return _tool_result(summary, payload)
+        return _ui_result(summary, payload)
 
     async def _handle_score(
         state: str | dict[str, Any] | list[Any],
@@ -672,7 +677,7 @@ def create_server(
         }
         if eval_res["transport"] is not None:
             payload["transport"] = eval_res["transport"]
-        return _tool_result(summary, payload)
+        return _ui_result(summary, payload)
 
     _EVALUATE_DESC = (
         "Evaluate multimodal state (Excel, Word, PPTX, PDF, media, files/<id>, HTTPS media URI "
@@ -799,7 +804,7 @@ def create_server(
             "stats": stats,
             "presets": presets,
         }
-        return _tool_result(summary, payload)
+        return _ui_result(summary, payload)
 
     server.add_tool(
         open_decisions_board,
@@ -982,6 +987,16 @@ def create_server(
         deleted = store.delete_preset(preset_id)
         return {"deleted": deleted, "preset_id": preset_id}
 
+    async def app_get_settings() -> dict[str, Any]:
+        return {"ui_locale": store.get_ui_locale()}
+
+    async def app_set_ui_locale(locale: str) -> dict[str, Any]:
+        try:
+            saved = store.set_ui_locale(locale)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        return {"ui_locale": saved}
+
     app_only_tools = [
         ("app_list_runs", app_list_runs, "List saved decision runs and aggregate metrics."),
         ("app_get_run", app_get_run, "Fetch full details for a single saved run."),
@@ -992,6 +1007,8 @@ def create_server(
         ("app_list_presets", app_list_presets, "List built-in and user-defined question presets."),
         ("app_save_preset", app_save_preset, "Create or update a reusable question preset."),
         ("app_delete_preset", app_delete_preset, "Delete a user-defined preset."),
+        ("app_get_settings", app_get_settings, "Fetch persisted MCP App UI settings (such as ui_locale)."),
+        ("app_set_ui_locale", app_set_ui_locale, "Persist MCP App UI language preference ('auto', 'ja', or 'en')."),
     ]
     for name, fn, desc in app_only_tools:
         server.add_tool(fn, name=name, description=desc, meta=APP_ONLY_META)

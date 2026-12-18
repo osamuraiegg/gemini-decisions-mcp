@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -20,9 +21,40 @@ ALLOWED_NOUL_CRITERIA_KEYS = frozenset(
 )
 
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{20,}")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/\s@\"'<>]+)@")
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "key",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "auth",
+        "sig",
+        "signature",
+        "secret",
+        "password",
+        "passwd",
+        "jwt",
+        "session",
+        "sas",
+        "se",
+        "sp",
+        "sv",
+        "sr",
+        "x-goog-signature",
+        "x-goog-credential",
+        "x-goog-algorithm",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+    }
+)
 _SENSITIVE_QUERY_RE = re.compile(
-    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|sig|signature|"
-    r"x-goog-signature|x-goog-credential|x-amz-signature|x-amz-credential)=)[^&\s\"'<>]+"
+    r"(?i)([?&#](?:key|api_key|apikey|token|access_token|auth|sig|signature|secret|password|passwd|"
+    r"jwt|session|sas|se|sp|sv|sr|x-goog-signature|x-goog-credential|x-goog-algorithm|"
+    r"x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&#\s\"'<>]+"
 )
 _JSON_DATA_BLOB_RE = re.compile(r'("data"\s*:\s*")[^"]{120,}(")')
 _LONG_BASE64_RE = re.compile(
@@ -30,12 +62,62 @@ _LONG_BASE64_RE = re.compile(
 )
 
 
+def sanitize_url_for_display(url: str, *, redact_all_query: bool = True) -> str:
+    """Redact credentials and query parameters from a URL for safe display/persistence."""
+    if not url:
+        return ""
+    raw = url.strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return sanitize_error_message(raw, max_len=200)
+    if not parts.scheme or not parts.netloc:
+        return sanitize_error_message(raw, max_len=200)
+
+    # Strip embedded user:pass@ credentials from netloc.
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    safe_netloc = f"{host}:{port}" if port is not None else host
+    if parts.username is not None or parts.password is not None:
+        safe_netloc = f"[REDACTED]@{safe_netloc}"
+
+    safe_query = ""
+    if parts.query:
+        if redact_all_query:
+            safe_query = "[REDACTED]"
+        else:
+            redacted_pairs: list[tuple[str, str]] = []
+            for k, v in parse_qsl(parts.query, keep_blank_values=True):
+                if k.lower() in _SENSITIVE_QUERY_KEYS or _API_KEY_RE.search(v):
+                    redacted_pairs.append((k, "[REDACTED]"))
+                else:
+                    redacted_pairs.append((k, v))
+            safe_query = urlencode(redacted_pairs)
+
+    return urlunsplit((parts.scheme, safe_netloc, parts.path, safe_query, ""))
+
+
+def sanitize_text_secrets(text: str) -> str:
+    """Redact API keys, bearer tokens, URL credentials, and sensitive URL params from free text."""
+    if not text:
+        return ""
+    cleaned = _API_KEY_RE.sub("[REDACTED_API_KEY]", text)
+    cleaned = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _SENSITIVE_QUERY_RE.sub(r"\1[REDACTED]", cleaned)
+    return cleaned
+
+
 def sanitize_error_message(message: str, max_len: int = MAX_ERROR_MESSAGE_LEN) -> str:
     """Redact API keys, signed URL secrets, and large base64 payloads, then truncate."""
     if not message:
         return ""
-    cleaned = _API_KEY_RE.sub("[REDACTED_API_KEY]", message)
-    cleaned = _SENSITIVE_QUERY_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = sanitize_text_secrets(message)
     cleaned = _JSON_DATA_BLOB_RE.sub(r"\1[REDACTED_BASE64]\2", cleaned)
     cleaned = _LONG_BASE64_RE.sub("[REDACTED_BASE64]", cleaned)
     if max_len > 0 and len(cleaned) > max_len:

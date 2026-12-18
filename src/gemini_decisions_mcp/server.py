@@ -14,10 +14,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
-from .client import DecisionsClient, resolve_default_model
+from .client import DecisionsClient, PreparedInput, resolve_default_model
 from .formatting import format_answer, get_field
-from .mime import normalize_input
-from .store import DecisionStore
+from .mime import _format_mb, plan_input
+from .store import DecisionStore, extract_state_metadata
 from .ui_loader import APP_MIME_TYPE, APP_URI, load_app_html
 from .validation import sanitize_error_message, validate_and_normalize_questions
 
@@ -221,6 +221,62 @@ def _aggregate_ensemble(
     return aggregated
 
 
+def _is_stale_cached_file_error(exc: Exception) -> bool:
+    """Return True if an error indicates a cached Gemini Files API upload expired or vanished."""
+    msg = str(exc).lower()
+    has_missing_signal = any(
+        token in msg
+        for token in ("404", "not found", "403", "permission_denied", "expired", "does not exist")
+    )
+    has_file_signal = "files/" in msg or "file" in msg
+    return has_missing_signal and has_file_signal
+
+
+def _build_preview_notes(prepared: PreparedInput) -> list[str]:
+    notes: list[str] = []
+    for entry in prepared.auto_uploaded:
+        path_name = Path(entry["path"]).name
+        file_name = entry["file_name"]
+        tag = "auto_upload cached" if entry.get("cached") else "auto_upload"
+        notes.append(f"[{tag}: {path_name} -> {file_name}]")
+    return notes
+
+
+def _build_transport_info(prepared: PreparedInput) -> dict[str, Any] | None:
+    if not (prepared.auto_uploaded or prepared.resolved_files or prepared.remote_uris):
+        return None
+    return {
+        "auto_uploaded": prepared.auto_uploaded,
+        "resolved_files": prepared.resolved_files,
+        "remote_uris": prepared.remote_uris,
+    }
+
+
+def _summarize_dry_run(
+    model: str,
+    questions: dict[str, dict[str, Any]],
+    input_plan: Any,
+) -> str:
+    budget_label = (
+        _format_mb(input_plan.max_inline_bytes)
+        if input_plan.max_inline_bytes > 0
+        else "unlimited"
+    )
+    header = (
+        f"[dry_run] valid | {len(questions)} question(s) | model={model} | "
+        f"{len(input_plan.items)} input item(s) | "
+        f"inline={_format_mb(input_plan.total_inline_bytes)} / {budget_label} | "
+        "no API call made"
+    )
+    lines = [header]
+    for item in input_plan.items:
+        target = item.file_name or item.display_uri or (str(item.local_path) if item.local_path else item.mime_type or "text")
+        mime_part = f" ({item.mime_type})" if item.mime_type else ""
+        size_part = f" raw={_format_mb(item.raw_bytes)}" if item.raw_bytes >= 1024 * 1024 else f" raw={item.raw_bytes}B"
+        lines.append(f"  - [{item.transport}]{mime_part}: {target}{size_part}")
+    return "\n".join(lines)
+
+
 def _tool_result(summary_text: str, payload: dict[str, Any]) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=summary_text)],
@@ -268,17 +324,46 @@ def create_server(
         questions: dict[str, dict[str, Any]],
         model: str | None = None,
         api_key: str | None = None,
+        prepared: PreparedInput | None = None,
     ) -> dict[str, Any]:
         resolved_model = resolve_default_model(model)
         normalized_questions = _normalize_questions(questions)
-        normalized_input = normalize_input(state)
+        owns_prepared = prepared is None
+        input_plan = None
+        if prepared is None:
+            input_plan = plan_input(state)
+            prepared = await decisions_client.prepare_input(input_plan, api_key=api_key)
+
         started = time.perf_counter()
-        res = await decisions_client.create_decision(
-            input_data=normalized_input,
-            questions=normalized_questions,
-            model=resolved_model,
-            api_key=api_key,
-        )
+        try:
+            try:
+                res = await decisions_client.create_decision(
+                    input_data=prepared.input_data,
+                    questions=normalized_questions,
+                    model=resolved_model,
+                    api_key=api_key,
+                )
+            except ToolError as exc:
+                cached_names = prepared.used_cached_uploads
+                if owns_prepared and input_plan is not None and cached_names and _is_stale_cached_file_error(exc):
+                    for stale_name in cached_names:
+                        decisions_client.evict_cached_file(stale_name)
+                    if decisions_client.delete_uploaded_files and prepared.uploaded_file_names:
+                        await decisions_client.delete_files(prepared.uploaded_file_names, api_key=api_key)
+                    prepared = await decisions_client.prepare_input(
+                        input_plan, api_key=api_key, bypass_cache=True
+                    )
+                    res = await decisions_client.create_decision(
+                        input_data=prepared.input_data,
+                        questions=normalized_questions,
+                        model=resolved_model,
+                        api_key=api_key,
+                    )
+                else:
+                    raise
+        finally:
+            if owns_prepared and decisions_client.delete_uploaded_files and prepared.uploaded_file_names:
+                await decisions_client.delete_files(prepared.uploaded_file_names, api_key=api_key)
         latency_ms = round((time.perf_counter() - started) * 1000, 1)
 
         prompt_feedback = get_field(res, "prompt_feedback", None)
@@ -336,6 +421,8 @@ def create_server(
             "usage": usage,
             "latency_ms": latency_ms,
             "model": resolved_model,
+            "preview_notes": _build_preview_notes(prepared),
+            "transport": _build_transport_info(prepared),
         }
 
     async def _handle_evaluate(
@@ -345,7 +432,29 @@ def create_server(
         api_key: str | None = None,
         tool_name: str = "decision_evaluate",
         label: str | None = None,
+        dry_run: bool = False,
     ) -> CallToolResult:
+        if dry_run:
+            resolved_model = resolve_default_model(model)
+            normalized_questions = _normalize_questions(questions)
+            input_plan = plan_input(state)
+            state_preview, file_paths = extract_state_metadata(state)
+            summary = _summarize_dry_run(resolved_model, normalized_questions, input_plan)
+            payload: dict[str, Any] = {
+                "view": "inline",
+                "kind": "dry_run",
+                "dry_run": True,
+                "valid": True,
+                "model": resolved_model,
+                "questions": normalized_questions,
+                "question_count": len(normalized_questions),
+                "input_plan": input_plan.to_summary_dict(),
+                "state_preview": state_preview,
+                "file_paths": file_paths,
+                "summary_text": summary,
+            }
+            return _tool_result(summary, payload)
+
         eval_res = await _raw_evaluate(
             state=state,
             questions=questions,
@@ -368,6 +477,7 @@ def create_server(
             answers=eval_res["answers"],
             summary_text=summary,
             label=label,
+            extra_preview_notes=eval_res["preview_notes"],
         )
         payload = {
             "view": "inline",
@@ -383,6 +493,8 @@ def create_server(
             "latency_ms": eval_res["latency_ms"],
             "model": eval_res["model"],
         }
+        if eval_res["transport"] is not None:
+            payload["transport"] = eval_res["transport"]
         return _tool_result(summary, payload)
 
     async def _handle_noul(
@@ -421,6 +533,7 @@ def create_server(
             questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
+            extra_preview_notes=eval_res["preview_notes"],
         )
         payload = {
             "view": "inline",
@@ -440,6 +553,8 @@ def create_server(
             "latency_ms": eval_res["latency_ms"],
             "model": eval_res["model"],
         }
+        if eval_res["transport"] is not None:
+            payload["transport"] = eval_res["transport"]
         return _tool_result(summary, payload)
 
     async def _handle_choice(
@@ -476,6 +591,7 @@ def create_server(
             questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
+            extra_preview_notes=eval_res["preview_notes"],
         )
         payload = {
             "view": "inline",
@@ -495,6 +611,8 @@ def create_server(
             "latency_ms": eval_res["latency_ms"],
             "model": eval_res["model"],
         }
+        if eval_res["transport"] is not None:
+            payload["transport"] = eval_res["transport"]
         return _tool_result(summary, payload)
 
     async def _handle_score(
@@ -531,6 +649,7 @@ def create_server(
             questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
+            extra_preview_notes=eval_res["preview_notes"],
         )
         payload = {
             "view": "inline",
@@ -551,23 +670,28 @@ def create_server(
             "latency_ms": eval_res["latency_ms"],
             "model": eval_res["model"],
         }
+        if eval_res["transport"] is not None:
+            payload["transport"] = eval_res["transport"]
         return _tool_result(summary, payload)
 
     _EVALUATE_DESC = (
-        "Evaluate multimodal state (Excel, Word, PPTX, PDF, media, code, text) "
-        "against multiple typed questions in parallel using Gemini Decisions API."
+        "Evaluate multimodal state (Excel, Word, PPTX, PDF, media, files/<id>, HTTPS media URI "
+        "dicts, code, text) against multiple typed questions in parallel using Gemini Decisions API. "
+        "Large local files automatically upload via Gemini Files API. Set dry_run=True for offline "
+        "pre-flight validation and transport planning without making an API call."
     )
     _NOUL_DESC = (
-        "Evaluate a binary (yes/no) question against multimodal input (Excel, PDF, media, text). "
-        "Returns calibrated probability (0.0 to 1.0) and confidence."
+        "Evaluate a binary (yes/no) question against multimodal input (Excel, PDF, media, "
+        "files/<id>, HTTPS media URI dicts, text). Returns calibrated probability (0.0 to 1.0) and confidence."
     )
     _CHOICE_DESC = (
-        "Select one option from a defined set of 2 to 255 choices over multimodal input. "
+        "Select one option from a defined set of 2 to 255 choices over multimodal input "
+        "(local files, files/<id>, HTTPS media URI dicts, text). "
         "Returns selected choice, confidence, and probability distribution."
     )
     _SCORE_DESC = (
-        "Rate multimodal input along an ordered rubric of at least two descriptive levels. "
-        "Returns a weighted float score and confidence."
+        "Rate multimodal input (local files, files/<id>, HTTPS media URI dicts, text) along an "
+        "ordered rubric of at least two descriptive levels. Returns a weighted float score and confidence."
     )
 
     async def decision_evaluate(
@@ -575,9 +699,10 @@ def create_server(
         questions: dict[str, dict[str, Any]],
         model: str | None = None,
         api_key: str | None = None,
+        dry_run: bool = False,
     ) -> CallToolResult:
         return await _handle_evaluate(
-            state=state, questions=questions, model=model, api_key=api_key
+            state=state, questions=questions, model=model, api_key=api_key, dry_run=dry_run
         )
 
     async def decision_noul(
@@ -767,6 +892,7 @@ def create_server(
             answers=eval_res["answers"],
             summary_text=summary,
             label=label or "UI Evaluation",
+            extra_preview_notes=eval_res["preview_notes"],
         )
         return {"run": stored}
 
@@ -783,18 +909,25 @@ def create_server(
         normalized_questions = _normalize_questions(questions)
         resolved_model = resolve_default_model(model)
         num_runs = max(2, min(int(runs), 7))
+        input_plan = plan_input(state)
+        prepared = await decisions_client.prepare_input(input_plan, api_key=api_key)
         started = time.perf_counter()
-        per_run = await asyncio.gather(
-            *[
-                _raw_evaluate(
-                    state=state,
-                    questions=normalized_questions,
-                    model=resolved_model,
-                    api_key=api_key,
-                )
-                for _ in range(num_runs)
-            ]
-        )
+        try:
+            per_run = await asyncio.gather(
+                *[
+                    _raw_evaluate(
+                        state=state,
+                        questions=normalized_questions,
+                        model=resolved_model,
+                        api_key=api_key,
+                        prepared=prepared,
+                    )
+                    for _ in range(num_runs)
+                ]
+            )
+        finally:
+            if decisions_client.delete_uploaded_files and prepared.uploaded_file_names:
+                await decisions_client.delete_files(prepared.uploaded_file_names, api_key=api_key)
         total_latency_ms = round((time.perf_counter() - started) * 1000, 1)
         total_input_tokens = sum(r["usage"]["input_tokens"] for r in per_run)
         merged_modality_tokens = _merge_modality_tokens(list(per_run))
@@ -816,6 +949,7 @@ def create_server(
             answers=aggregated,
             summary_text=summary,
             label=label or f"Ensemble x{num_runs}",
+            extra_preview_notes=_build_preview_notes(prepared),
         )
         return {
             "run": stored,

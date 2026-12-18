@@ -1,4 +1,48 @@
-export type DecisionKind = 'noul' | 'choice' | 'score' | 'evaluate' | 'ensemble';
+export type DecisionKind = 'noul' | 'choice' | 'score' | 'evaluate' | 'ensemble' | 'dry_run';
+
+export interface PlannedInputItemInfo {
+  index: number;
+  transport: 'inline_text' | 'inline_media' | 'auto_upload' | 'files_api_ref' | 'remote_uri' | string;
+  raw_bytes: number;
+  inline_cost_bytes: number;
+  media_type?: string;
+  mime_type?: string;
+  path?: string;
+  file_name?: string;
+  uri?: string;
+  options?: Record<string, unknown>;
+}
+
+export interface InputPlanInfo {
+  item_count: number;
+  total_inline_bytes: number;
+  max_inline_bytes: number;
+  auto_upload_enabled: boolean;
+  would_auto_upload: {
+    index: number;
+    path: string;
+    mime_type?: string;
+    raw_bytes: number;
+  }[];
+  files_api_refs: string[];
+  remote_uris: string[];
+  items: PlannedInputItemInfo[];
+}
+
+export interface TransportInfo {
+  auto_uploaded?: {
+    path: string;
+    file_name: string;
+    mime_type?: string;
+    raw_bytes?: number;
+    cached?: boolean;
+  }[];
+  resolved_files?: {
+    file_name: string;
+    mime_type?: string;
+  }[];
+  remote_uris?: string[];
+}
 
 export interface ModalityTokenUsage {
   modality: string;
@@ -74,6 +118,9 @@ export interface SavedRun {
   question_count?: number;
   questions?: Record<string, QuestionDef>;
   answers?: Record<string, AnyAnswer>;
+  dry_run?: boolean;
+  input_plan?: InputPlanInfo;
+  transport?: TransportInfo;
 }
 
 export interface RunStats {
@@ -115,6 +162,11 @@ export interface InlineToolPayload {
   usage?: UsageInfo;
   latency_ms?: number;
   model?: string;
+  dry_run?: boolean;
+  valid?: boolean;
+  question_count?: number;
+  input_plan?: InputPlanInfo;
+  transport?: TransportInfo;
 }
 
 export interface BoardToolPayload {

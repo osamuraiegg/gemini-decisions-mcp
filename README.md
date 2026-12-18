@@ -319,9 +319,14 @@ To isolate local/network overhead from Google's backend processing, 10 consecuti
 
 `DecisionsClient` caches `genai.Client` per API key so the connection stays warm (~6–10 ms network+local overhead) while the MCP server is running (closing the host app closes the stdio server cleanly). Any fluctuation between ~150 ms and ~350 ms reflects Google's per-request backend routing and serving load (`Server-Timing` duration).
 
-### Reliability, Retries & Environment Variables
+### Reliability, Remote Inputs, Dry Run & Environment Variables
 
-`DecisionsClient` applies jittered exponential backoff across transient `408` / `429` / `5XX` responses and idle HTTP Keep-Alive disconnects within a bounded timeout budget, honors HTTP `Retry-After` headers (aborting immediately when `Retry-After` exceeds the remaining budget), never retries HTTP 400 safety blocks, and redacts API keys, signed URL query secrets, and large base64 blobs from error messages.
+- **Resilient Retries & Safety Handling**: `DecisionsClient` applies jittered exponential backoff across transient `408` / `429` / `5XX` responses and idle HTTP Keep-Alive disconnects within a bounded timeout budget, honors HTTP `Retry-After` headers (aborting immediately when `Retry-After` exceeds the remaining budget), never retries HTTP 400 safety blocks, and redacts API keys, embedded URL credentials, signed URL query secrets, and large base64 blobs from error messages and SQLite history previews.
+- **Hybrid Remote Inputs & Automatic Large-File Upload**:
+  - Pass `files/<id>` directly (as a standalone string, `{"type": "file", "name": "files/<id>"}`, or typed media dict `{"type": "video", "uri": "files/<id>", "resolution": "low"}`) to resolve via `client.files.get()` and wait until `ACTIVE`.
+  - Pass public `https://` media URLs via structured media dicts (e.g. `{"type": "image", "uri": "https://..."}`); bare `https://...` strings remain plain text so URL/phishing text evaluations are never hijacked. Non-HTTPS schemes, embedded credentials, and localhost/private IP hosts are rejected locally, and signed URL query parameters are redacted in `history.db` and UI views.
+  - Local files exceeding `GEMINI_DECISION_MAX_INLINE_BYTES` (default 20 MiB base64-adjusted) automatically upload via the Gemini Files API (preserving strict Office/media MIME types) with an in-process SHA-256 cache isolated per API key. Set `GEMINI_DECISION_DELETE_UPLOADED_FILES=true` to delete temporary uploads immediately after each run.
+- **Offline `dry_run` Pre-flight Mode**: Call `decision_evaluate(..., dry_run=True)` to validate/normalize questions, check MIME types, inspect the transport plan (`inline_text`, `inline_media`, `auto_upload`, `files_api_ref`, `remote_uri`), and verify payload budgets completely offline (no API key, no network calls, no SQLite history writes).
 
 | Environment Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -331,6 +336,9 @@ To isolate local/network overhead from Google's backend processing, 10 consecuti
 | `GEMINI_DECISION_TIMEOUT` | `15.0` | Total per-call timeout budget in seconds (also enforced per attempt and against `Retry-After`). |
 | `GEMINI_DECISION_RETRY_CONNECTION_ERRORS` | `true` | Retry transient network/Keep-Alive disconnects (`true`/`false`). |
 | `GEMINI_DECISION_MAX_INLINE_BYTES` | `20971520` (20 MiB) | Cumulative base64-adjusted inline payload budget (`0` disables pre-flight cap). |
+| `GEMINI_DECISION_AUTO_UPLOAD` | `true` | Automatically upload local binary files exceeding the inline budget via Gemini Files API (`true`/`false`). |
+| `GEMINI_DECISION_UPLOAD_TIMEOUT` | `120.0` | Timeout in seconds while waiting for Files API `PROCESSING` -> `ACTIVE` completion. |
+| `GEMINI_DECISION_DELETE_UPLOADED_FILES` | `false` | Delete auto-uploaded Files API resources immediately after each run instead of caching by SHA-256 (`true`/`false`). |
 | `GEMINI_DECISIONS_DATA_DIR` | `~/.local/share/gemini-decisions-mcp` | Directory for SQLite run history and presets (or pass `--data-dir`). |
 
 ---

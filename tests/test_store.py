@@ -157,3 +157,44 @@ def test_store_migrates_legacy_db_without_modality_column(tmp_path: Path) -> Non
     migrated = store.get_run("old1")
     assert migrated is not None
     assert migrated["input_tokens_by_modality"] == []
+
+
+def test_extract_state_metadata_redacts_signed_urls_and_handles_remote_refs() -> None:
+    preview, paths = extract_state_metadata(
+        [
+            "files/abc123",
+            {"type": "file", "name": "files/def456"},
+            {
+                "type": "image",
+                "uri": "https://storage.googleapis.com/b/pic.png?X-Goog-Signature=supersecret&foo=bar",
+                "mime_type": "image/png",
+            },
+            "Inspect https://alice:hunter2@example.com/path?page=2&token=tok_secret#access_token=frag_secret and AIzaSyDummyKey12345678901234567890",
+            "https://generativelanguage.googleapis.com/v1beta/files/bare_text_url?key=AIzaSyAnotherSecret123456789012345",
+        ],
+        extra_notes=["[auto_upload: video.mp4 -> files/up789]"],
+    )
+    assert paths == []
+    assert "[files_api: files/abc123]" in preview
+    assert "[files_api: files/def456]" in preview
+    assert "[files_api: files/bare_text_url]" not in preview
+    assert "[remote image (image/png): https://storage.googleapis.com/b/pic.png?[REDACTED]]" in preview
+    assert "supersecret" not in preview
+    assert "hunter2" not in preview
+    assert "tok_secret" not in preview
+    assert "frag_secret" not in preview
+    assert "AIzaSyDummyKey" not in preview
+    assert "AIzaSyAnotherSecret" not in preview
+    assert "page=2" in preview
+    assert "[auto_upload: video.mp4 -> files/up789]" in preview
+
+    # Bearer token redaction + extra_notes preserved even when body is truncated
+    long_preview, _ = extract_state_metadata(
+        "Authorization: Bearer ya29.super_secret_oauth_token_123456\n" + ("x" * 500),
+        max_preview_chars=160,
+        extra_notes=["[auto_upload: huge.mp4 -> files/up999]"],
+    )
+    assert "super_secret_oauth_token" not in long_preview
+    assert "Bearer [REDACTED]" in long_preview
+    assert "[auto_upload: huge.mp4 -> files/up999]" in long_preview
+    assert len(long_preview) <= 160

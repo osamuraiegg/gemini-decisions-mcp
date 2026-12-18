@@ -322,9 +322,14 @@ Office 文書やメディアファイルを Decisions API に渡す際、MIME �
 
 `DecisionsClient` は API キー単位で `genai.Client` をキャッシュし、MCP サーバー稼働中（Antigravity 等を開いている間）は HTTP Keep-Alive により通信オーバーヘッドを約 6〜10 ms に維持します（アプリ終了・MCP 再起動で自動切断されます）。全体の 150〜350 ms 帯の揺らぎは Google 側の 1 リクエストごとの振り分けと負荷によるものです。
 
-### 耐障害性・リトライ・環境変数
+### 耐障害性・リモート入力・Dry Run・環境変数
 
-`DecisionsClient` は一時的な `408` / `429` / `5XX` および Keep-Alive アイドル切断に対して全体タイムアウト予算内でジッター付き指数バックオフリトライを行い、`Retry-After` ヘッダを尊重します（残り予算を超える場合は即座に中断）。HTTP 400 の安全性ブロックはリトライせず即座にエラー返却し、すべてのエラーメッセージから API キー・署名付き URL の秘密クエリ・長大な base64 文字列を自動でマスクします。
+- **リトライ・安全性ブロック・シークレットマスク**: `DecisionsClient` は一時的な `408` / `429` / `5XX` および Keep-Alive アイドル切断に対して全体タイムアウト予算内でジッター付き指数バックオフリトライを行い、`Retry-After` ヘッダを尊重します（残り予算を超える場合は即座に中断）。HTTP 400 の安全性ブロックはリトライせず即座にエラー返却し、エラーメッセージおよび SQLite 履歴プレビューから API キー・URL 埋込認証情報・署名付き URL のクエリ秘密値・長大な base64 文字列を自動でマスクします。
+- **ハイブリッド型リモート入力 & 大容量ファイルの自動アップロード**:
+  - `files/<id>`（単独文字列、`{"type": "file", "name": "files/<id>"}`、または `{"type": "video", "uri": "files/<id>", "resolution": "low"}`）を渡すと `client.files.get()` で自動解決し、`PROCESSING` 中は `ACTIVE` になるまで待機します。
+  - 公開 `https://` メディア URL は構造化メディア dict（例: `{"type": "image", "uri": "https://..."}`）でのみリモートメディアとして扱い、裸の `https://...` 文字列はテキストのまま維持します（フィッシング URL やログ判定での誤動作を防止）。非 HTTPS・埋込認証情報・localhost / プライベート IP はローカルで拒否し、署名付き URL のクエリは履歴保存時・UI 表示時に自動マスクします。
+  - `GEMINI_DECISION_MAX_INLINE_BYTES`（既定 20 MiB、base64 換算）を超えるローカルバイナリファイルは厳密な MIME 型を維持したまま Gemini Files API へ自動アップロードされ、API キー単位で分離されたプロセス内 SHA-256 キャッシュで再利用されます。評価ごとに即削除したい場合は `GEMINI_DECISION_DELETE_UPLOADED_FILES=true` を設定してください。
+- **オフライン `dry_run` プリフライト検証**: `decision_evaluate(..., dry_run=True)` を指定すると、API キー不要・ゼロ通信・SQLite 履歴保存なしで、質問の検証・正規化、MIME 判定、各入力の送信計画（`inline_text` / `inline_media` / `auto_upload` / `files_api_ref` / `remote_uri`）と予算チェック結果を確認できます。
 
 | 環境変数 | デフォルト | 用途 |
 | :--- | :--- | :--- |
@@ -334,6 +339,9 @@ Office 文書やメディアファイルを Decisions API に渡す際、MIME �
 | `GEMINI_DECISION_TIMEOUT` | `15.0` | 1 呼び出しあたりの全体タイムアウト予算（秒）。各試行および `Retry-After` 判定に適用。 |
 | `GEMINI_DECISION_RETRY_CONNECTION_ERRORS` | `true` | ネットワーク断・Keep-Alive 切断時の自動リトライ有効化（`true`/`false`）。 |
 | `GEMINI_DECISION_MAX_INLINE_BYTES` | `20971520` (20 MiB) | 累積インライン入力の上限バイト数（base64 換算、`0` で事前チェック無効化）。 |
+| `GEMINI_DECISION_AUTO_UPLOAD` | `true` | インライン上限を超えるローカルファイルの Gemini Files API 自動アップロード有効化（`true`/`false`）。 |
+| `GEMINI_DECISION_UPLOAD_TIMEOUT` | `120.0` | Files API の `PROCESSING` → `ACTIVE` 待機タイムアウト（秒）。 |
+| `GEMINI_DECISION_DELETE_UPLOADED_FILES` | `false` | 自動アップロードした Files API ファイルを SHA-256 キャッシュせず評価完了ごとに即削除（`true`/`false`）。 |
 | `GEMINI_DECISIONS_DATA_DIR` | `~/.local/share/gemini-decisions-mcp` | SQLite 履歴・プリセットの保存ディレクトリ（`--data-dir` でも指定可）。 |
 
 ---

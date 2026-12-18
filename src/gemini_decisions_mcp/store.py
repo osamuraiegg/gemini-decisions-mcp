@@ -12,6 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .mime import FILES_API_NAME_RE, extract_files_api_name
+from .validation import sanitize_text_secrets, sanitize_url_for_display
+
 MAX_PREVIEW_CHARS = 4096
 
 BUILTIN_PRESETS: list[dict[str, Any]] = [
@@ -261,11 +264,15 @@ def _safe_existing_file(candidate: str | Path) -> Path | None:
 
 
 def extract_state_metadata(
-    state: Any, max_preview_chars: int = MAX_PREVIEW_CHARS
+    state: Any,
+    max_preview_chars: int = MAX_PREVIEW_CHARS,
+    *,
+    extra_notes: list[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Extract a safe bounded text preview and referenced existing file paths from state.
+    """Extract a safe bounded text preview and referenced existing local file paths from state.
 
-    Never stores raw binary or base64 payloads in the preview.
+    Never stores raw binary/base64 payloads, API keys, embedded URL credentials,
+    or signed URL secrets in the preview.
     """
     parts: list[str] = []
     file_paths: list[str] = []
@@ -284,7 +291,12 @@ def extract_state_metadata(
                 _add_path(existing)
                 parts.append(f"[file: {existing}]")
             else:
-                parts.append(str(item))
+                text = str(item)
+                stripped = text.strip()
+                if isinstance(item, str) and FILES_API_NAME_RE.match(stripped):
+                    parts.append(f"[files_api: {stripped}]")
+                else:
+                    parts.append(sanitize_text_secrets(text))
             return
 
         if isinstance(item, list):
@@ -294,9 +306,32 @@ def extract_state_metadata(
 
         if isinstance(item, dict):
             item_type = item.get("type")
+            if item_type == "file":
+                raw_ref = item.get("name") or item.get("uri")
+                if isinstance(raw_ref, str) and raw_ref.strip():
+                    file_name = extract_files_api_name(raw_ref)
+                    if file_name is not None:
+                        parts.append(f"[files_api: {file_name}]")
+                    else:
+                        parts.append(
+                            f"[file_ref: {sanitize_url_for_display(raw_ref, redact_all_query=True)}]"
+                        )
+                else:
+                    parts.append("[file_ref: <invalid>]")
+                return
+
             if item_type in {"document", "image", "audio", "video"}:
+                uri = item.get("uri")
                 data = item.get("data")
-                mime = item.get("mime_type", "unknown")
+                mime = item.get("mime_type") or "auto"
+                if isinstance(uri, str) and uri.strip():
+                    file_name = extract_files_api_name(uri)
+                    if file_name is not None:
+                        parts.append(f"[files_api {item_type} ({mime}): {file_name}]")
+                    else:
+                        safe_uri = sanitize_url_for_display(uri, redact_all_query=True)
+                        parts.append(f"[remote {item_type} ({mime}): {safe_uri}]")
+                    return
                 if isinstance(data, (str, Path)):
                     existing = _safe_existing_file(data)
                     if existing is not None:
@@ -306,15 +341,28 @@ def extract_state_metadata(
                 parts.append(f"[{item_type} ({mime}): <inline binary omitted>]")
                 return
             if item_type == "text" and isinstance(item.get("text"), str):
-                parts.append(item["text"])
+                parts.append(sanitize_text_secrets(item["text"]))
                 return
-            parts.append(json.dumps(item, ensure_ascii=False))
+            parts.append(sanitize_text_secrets(json.dumps(item, ensure_ascii=False)))
             return
 
-        parts.append(str(item))
+        parts.append(sanitize_text_secrets(str(item)))
 
     _visit(state)
-    combined = "\n".join(p for p in parts if p)
+    notes_list = [sanitize_text_secrets(note) for note in (extra_notes or []) if note]
+    notes_block = "\n".join(notes_list)
+    body = "\n".join(p for p in parts if p)
+    if notes_block:
+        reserve = len(notes_block) + (1 if body else 0)
+        body_budget = max(0, max_preview_chars - reserve)
+        if body and len(body) > body_budget:
+            if body_budget > 16:
+                body = body[: body_budget - 16].rstrip() + "\n... (truncated)"
+            else:
+                body = ""
+        combined = f"{body}\n{notes_block}" if body else notes_block
+    else:
+        combined = body
     if len(combined) > max_preview_chars:
         combined = combined[: max_preview_chars - 16].rstrip() + "\n... (truncated)"
     return combined, file_paths
@@ -466,11 +514,14 @@ class DecisionStore:
         summary_text: str,
         label: str | None = None,
         input_tokens_by_modality: list[dict[str, Any]] | None = None,
+        extra_preview_notes: list[str] | None = None,
     ) -> dict[str, Any]:
         """Persist an evaluation run and return its stored record."""
         run_id = uuid.uuid4().hex[:12]
         created_at = _utc_now_iso()
-        state_preview, file_paths = extract_state_metadata(state)
+        state_preview, file_paths = extract_state_metadata(
+            state, extra_notes=extra_preview_notes
+        )
         modality_usage = list(input_tokens_by_modality or [])
 
         with self._connect() as conn:

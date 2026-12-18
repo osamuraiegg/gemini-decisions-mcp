@@ -33,6 +33,139 @@ function formatDelta(val: number): { text: string; cls: string } {
   };
 }
 
+export interface SourceBadge {
+  kind: 'files_api' | 'remote_uri' | 'auto_upload';
+  label: string;
+  detail: string;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function compactUrlLabel(uri: string): string {
+  try {
+    const parsed = new URL(uri);
+    const tail = parsed.pathname.length > 26 ? `…${parsed.pathname.slice(-24)}` : parsed.pathname;
+    return `${parsed.host}${tail}`;
+  } catch {
+    return uri.length > 42 ? `${uri.slice(0, 39)}…` : uri;
+  }
+}
+
+export function extractSourceBadges(run: SavedRun): SourceBadge[] {
+  const badges: SourceBadge[] = [];
+  const seen = new Set<string>();
+  const add = (dedupKey: string, badge: SourceBadge) => {
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
+      badges.push(badge);
+    }
+  };
+
+  const tr = run.transport;
+  if (tr) {
+    for (const up of tr.auto_uploaded || []) {
+      const name = basename(up.path);
+      add(`auto_upload:${up.file_name}`, {
+        kind: 'auto_upload',
+        label: `${name} → ${up.file_name}${up.cached ? ' (cached)' : ''}`,
+        detail: `${up.path} -> ${up.file_name}`,
+      });
+    }
+    for (const f of tr.resolved_files || []) {
+      add(`files_api:${f.file_name}`, {
+        kind: 'files_api',
+        label: f.file_name,
+        detail: f.mime_type ? `${f.file_name} (${f.mime_type})` : f.file_name,
+      });
+    }
+    for (const u of tr.remote_uris || []) {
+      add(`remote_uri:${u}`, {
+        kind: 'remote_uri',
+        label: compactUrlLabel(u),
+        detail: u,
+      });
+    }
+  }
+
+  const preview = run.state_preview || '';
+  if (preview) {
+    const autoRe = /\[(auto_upload(?: cached)?): ([^\]]+? -> (files\/[A-Za-z0-9_-]+))\]/g;
+    for (const match of preview.matchAll(autoRe)) {
+      const detail = match[2];
+      const fileName = match[3];
+      const cached = match[1].includes('cached');
+      add(`auto_upload:${fileName}`, {
+        kind: 'auto_upload',
+        label: cached ? `${detail.replace(' -> ', ' → ')} (cached)` : detail.replace(' -> ', ' → '),
+        detail,
+      });
+    }
+
+    const filesRe = /\[files_api(?: [^\]:]+)?:\s*(files\/[A-Za-z0-9_-]+)\]/g;
+    for (const match of preview.matchAll(filesRe)) {
+      add(`files_api:${match[1]}`, {
+        kind: 'files_api',
+        label: match[1],
+        detail: match[1],
+      });
+    }
+
+    const remoteRe = /\[remote ([^:\]]+):\s*(https:\/\/.+?)\](?=\r?\n|$)/g;
+    for (const match of preview.matchAll(remoteRe)) {
+      add(`remote_uri:${match[2]}`, {
+        kind: 'remote_uri',
+        label: compactUrlLabel(match[2]),
+        detail: `${match[1]}: ${match[2]}`,
+      });
+    }
+  }
+
+  return badges;
+}
+
+interface SourceBadgesStripProps {
+  locale: Locale;
+  badges: SourceBadge[];
+}
+
+export const SourceBadgesStrip: React.FC<SourceBadgesStripProps> = ({ locale, badges }) => {
+  if (!badges.length) return null;
+  return (
+    <div className="btn-row" style={{ marginTop: 2, flexWrap: 'wrap' }}>
+      <span className="subtle">{t(locale, 'transportSources')}:</span>
+      {badges.map((b) => {
+        if (b.kind === 'files_api') {
+          return (
+            <span key={`fa-${b.detail}`} className="badge info mono" title={b.detail}>
+              ☁️ {t(locale, 'filesApiBadge')}: {b.label}
+            </span>
+          );
+        }
+        if (b.kind === 'auto_upload') {
+          return (
+            <span key={`au-${b.detail}`} className="badge warning mono" title={b.detail}>
+              ⬆️ {t(locale, 'autoUploadBadge')}: {b.label}
+            </span>
+          );
+        }
+        return (
+          <span key={`ru-${b.detail}`} className="badge mono" title={b.detail}>
+            🌐 {t(locale, 'remoteUriBadge')}: {b.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+};
+
 interface FileChipsProps {
   locale: Locale;
   filePaths: string[];
@@ -108,6 +241,7 @@ export const RunResultPanel: React.FC<RunResultPanelProps> = ({
   };
 
   const singleKind = useMemo(() => {
+    if (run.dry_run || run.kind === 'dry_run') return 'dry_run';
     if (run.kind === 'ensemble') return 'ensemble';
     if (entries.length === 1) {
       const [qId, ans] = entries[0];
@@ -117,7 +251,9 @@ export const RunResultPanel: React.FC<RunResultPanelProps> = ({
       if (qType === 'score' || 'score' in ans) return 'score';
     }
     return 'evaluate';
-  }, [run.kind, entries, questions]);
+  }, [run.dry_run, run.kind, entries, questions]);
+
+  const sourceBadges = useMemo(() => extractSourceBadges(run), [run]);
 
   const buildStage2Prompt = (qIds: string[]) => {
     const lines = [
@@ -705,33 +841,133 @@ export const RunResultPanel: React.FC<RunResultPanelProps> = ({
     );
   };
 
+  const renderDryRunPlan = () => {
+    const plan = run.input_plan;
+    const qEntries = Object.entries(questions);
+    const budgetText = plan
+      ? plan.max_inline_bytes > 0
+        ? `${formatByteSize(plan.total_inline_bytes)} / ${formatByteSize(plan.max_inline_bytes)}`
+        : `${formatByteSize(plan.total_inline_bytes)} / unlimited`
+      : '—';
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="btn-row" style={{ flexWrap: 'wrap' }}>
+          <span className="metric-pill">
+            {t(locale, 'plannedQuestions')}: <strong>{run.question_count ?? qEntries.length}</strong>
+          </span>
+          <span className="metric-pill">
+            {t(locale, 'inlineBudgetLabel')}: <strong className="mono">{budgetText}</strong>
+          </span>
+          {plan && plan.would_auto_upload.length > 0 && (
+            <span className="badge warning">
+              ⬆️ {t(locale, 'autoUploadBadge')}: {plan.would_auto_upload.length}
+            </span>
+          )}
+          {plan && plan.files_api_refs.length > 0 && (
+            <span className="badge info">
+              ☁️ {t(locale, 'filesApiBadge')}: {plan.files_api_refs.length}
+            </span>
+          )}
+          {plan && plan.remote_uris.length > 0 && (
+            <span className="badge">
+              🌐 {t(locale, 'remoteUriBadge')}: {plan.remote_uris.length}
+            </span>
+          )}
+        </div>
+
+        {plan && plan.items.length > 0 && (
+          <div style={{ overflowX: 'auto', border: '1px solid var(--bd-2)', borderRadius: 8 }}>
+            <table className="audit-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 120 }}>{t(locale, 'plannedItems')}</th>
+                  <th style={{ width: 140 }}>MIME</th>
+                  <th>Target</th>
+                  <th style={{ width: 92 }}>Raw Size</th>
+                </tr>
+              </thead>
+              <tbody>
+                {plan.items.map((item) => {
+                  const badgeCls =
+                    item.transport === 'auto_upload'
+                      ? 'badge warning mono'
+                      : item.transport === 'files_api_ref'
+                        ? 'badge info mono'
+                        : 'badge mono';
+                  const target =
+                    item.file_name ||
+                    item.uri ||
+                    (item.path ? basename(item.path) : item.media_type || 'text');
+                  return (
+                    <tr key={item.index}>
+                      <td>
+                        <span className={badgeCls}>{item.transport}</span>
+                      </td>
+                      <td className="mono subtle">{item.mime_type || 'auto'}</td>
+                      <td className="mono" title={item.path || item.uri || item.file_name || ''}>
+                        {target}
+                      </td>
+                      <td className="mono">{formatByteSize(item.raw_bytes)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {qEntries.length > 0 && (
+          <div className="btn-row" style={{ flexWrap: 'wrap' }}>
+            {qEntries.map(([qId, qDef]) => (
+              <span key={qId} className="badge mono">
+                {qId}: {qDef.type}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="card">
       <div className="metrics-row">
-        <span className="badge info">{run.kind.toUpperCase()}</span>
-        {run.model && <span className="badge mono">{run.model}</span>}
-        <span className="metric-pill">
-          {t(locale, 'inputTokens')}: <strong>{run.input_tokens.toLocaleString()}</strong>
-          {run.input_tokens_by_modality && run.input_tokens_by_modality.length > 0 && (
-            <span className="subtle mono" style={{ marginLeft: 4 }}>
-              ({run.input_tokens_by_modality.map((m) => `${m.modality} ${m.tokens.toLocaleString()}`).join(' · ')})
+        {singleKind === 'dry_run' ? (
+          <>
+            <span className="badge warning">{t(locale, 'dryRunBadge')}</span>
+            <span className="badge success">{t(locale, 'dryRunNoApiCall')}</span>
+            {run.model && <span className="badge mono">{run.model}</span>}
+          </>
+        ) : (
+          <>
+            <span className="badge info">{run.kind.toUpperCase()}</span>
+            {run.model && <span className="badge mono">{run.model}</span>}
+            <span className="metric-pill">
+              {t(locale, 'inputTokens')}: <strong>{run.input_tokens.toLocaleString()}</strong>
+              {run.input_tokens_by_modality && run.input_tokens_by_modality.length > 0 && (
+                <span className="subtle mono" style={{ marginLeft: 4 }}>
+                  ({run.input_tokens_by_modality.map((m) => `${m.modality} ${m.tokens.toLocaleString()}`).join(' · ')})
+                </span>
+              )}
             </span>
-          )}
-        </span>
-        <span className="metric-pill">
-          {t(locale, 'outputTokens')}: <strong>0</strong>
-        </span>
-        <span className="metric-pill">
-          {t(locale, 'latency')}: <strong>{run.latency_ms.toFixed(1)} ms</strong>
-        </span>
-        <span className="subtle mono">#{run.id}</span>
-        {baselineRun && (
-          <span className="badge warning">
-            {t(locale, 'deltaFromBase')} (#{baselineRun.id})
-          </span>
+            <span className="metric-pill">
+              {t(locale, 'outputTokens')}: <strong>0</strong>
+            </span>
+            <span className="metric-pill">
+              {t(locale, 'latency')}: <strong>{run.latency_ms.toFixed(1)} ms</strong>
+            </span>
+            <span className="subtle mono">#{run.id}</span>
+            {baselineRun && (
+              <span className="badge warning">
+                {t(locale, 'deltaFromBase')} (#{baselineRun.id})
+              </span>
+            )}
+          </>
         )}
       </div>
 
+      {singleKind === 'dry_run' && renderDryRunPlan()}
       {singleKind === 'noul' && entries[0] && renderSingleNoul(entries[0][0], entries[0][1] as NoulAnswer)}
       {singleKind === 'choice' && entries[0] && renderSingleChoice(entries[0][0], entries[0][1] as ChoiceAnswer)}
       {singleKind === 'score' && entries[0] && renderSingleScore(entries[0][0], entries[0][1] as ScoreAnswer)}
@@ -739,6 +975,7 @@ export const RunResultPanel: React.FC<RunResultPanelProps> = ({
       {singleKind === 'evaluate' && renderEvaluateTable()}
 
       <FileChips locale={locale} filePaths={run.file_paths || []} onOpenFile={onOpenFile} />
+      <SourceBadgesStrip locale={locale} badges={sourceBadges} />
 
       {!compact && run.state_preview && (
         <div className="field-group">
@@ -747,7 +984,7 @@ export const RunResultPanel: React.FC<RunResultPanelProps> = ({
         </div>
       )}
 
-      {caps.serverTools && onQuickRerun && (
+      {singleKind !== 'dry_run' && caps.serverTools && onQuickRerun && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="btn-row">
             <button

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import inspect
 import json
 import logging
@@ -13,6 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -21,6 +23,12 @@ from typing import Any
 from google import genai
 from mcp.server.mcpserver.exceptions import ToolError
 
+from .mime import (
+    InputPlan,
+    _build_media_content,
+    _check_mime_matches_media_type,
+    build_uri_media_content,
+)
 from .validation import sanitize_error_message
 
 try:
@@ -46,6 +54,11 @@ DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_RETRY_BASE_DELAY = 0.5
 DEFAULT_RETRY_MAX_DELAY = 4.0
 DEFAULT_RETRY_CONNECTION_ERRORS = True
+DEFAULT_UPLOAD_TIMEOUT_SECONDS = 120.0
+DEFAULT_DELETE_UPLOADED_FILES = False
+DEFAULT_UPLOAD_POLL_INTERVAL = 1.0
+_CACHE_EXPIRY_BUFFER_SECONDS = 300.0
+_DEFAULT_FILES_TTL_SECONDS = 47 * 3600.0
 
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 SAFETY_BLOCK_CODES = frozenset(
@@ -360,6 +373,88 @@ def _compute_backoff_delay(attempt: int, base_delay: float, max_delay: float) ->
     return raw * random.uniform(0.75, 1.0)
 
 
+def _compute_file_sha256(path: Path) -> str:
+    """Stream-compute SHA-256 hex digest of a local file without loading it fully into RAM."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _api_key_fingerprint(api_key: str) -> str:
+    """Return a short non-reversible fingerprint to isolate upload caches per API key."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+def _file_state_name(file_obj: Any) -> str:
+    """Normalize a Files API File.state enum or string to uppercase (e.g. ACTIVE/PROCESSING/FAILED)."""
+    raw = getattr(file_obj, "state", None)
+    if raw is None and isinstance(file_obj, Mapping):
+        raw = file_obj.get("state")
+    if raw is None:
+        return "ACTIVE"
+    val = getattr(raw, "value", raw)
+    text = str(val).strip().upper()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    return text or "ACTIVE"
+
+
+def _file_field(file_obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(file_obj, Mapping):
+        return file_obj.get(name, default)
+    return getattr(file_obj, name, default)
+
+
+def _parse_expiration_epoch(value: Any) -> float | None:
+    """Convert a datetime or ISO-8601 string expiration_time into UTC epoch seconds."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.timestamp()
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+@dataclass
+class _CachedUploadedFile:
+    name: str
+    uri: str
+    mime_type: str
+    expires_at: float
+
+
+@dataclass
+class PreparedInput:
+    """Resolved GenAI input payload and transport telemetry produced from an InputPlan."""
+
+    input_data: Any
+    uploaded_file_names: list[str] = field(default_factory=list)
+    auto_uploaded: list[dict[str, Any]] = field(default_factory=list)
+    resolved_files: list[dict[str, Any]] = field(default_factory=list)
+    remote_uris: list[str] = field(default_factory=list)
+
+    @property
+    def used_cached_uploads(self) -> list[str]:
+        return [
+            entry["file_name"]
+            for entry in self.auto_uploaded
+            if entry.get("cached") and entry.get("file_name")
+        ]
+
+
 class DecisionsClient:
     """Async wrapper around the Google GenAI Decisions API (gemini-decision-2)."""
 
@@ -371,6 +466,9 @@ class DecisionsClient:
         retry_max_delay: float = DEFAULT_RETRY_MAX_DELAY,
         timeout_seconds: float | None = None,
         retry_connection_errors: bool | None = None,
+        upload_timeout_seconds: float | None = None,
+        delete_uploaded_files: bool | None = None,
+        upload_poll_interval: float = DEFAULT_UPLOAD_POLL_INTERVAL,
     ) -> None:
         self.default_api_key = default_api_key
         if max_retries is None:
@@ -400,7 +498,27 @@ class DecisionsClient:
                 "GEMINI_DECISION_RETRY_CONNECTION_ERRORS", DEFAULT_RETRY_CONNECTION_ERRORS
             )
         self.retry_connection_errors = bool(retry_connection_errors)
+
+        if upload_timeout_seconds is None:
+            raw_upload_timeout = os.environ.get("GEMINI_DECISION_UPLOAD_TIMEOUT")
+            if raw_upload_timeout is not None and raw_upload_timeout.strip():
+                try:
+                    upload_timeout_seconds = float(raw_upload_timeout.strip())
+                except ValueError:
+                    upload_timeout_seconds = DEFAULT_UPLOAD_TIMEOUT_SECONDS
+            else:
+                upload_timeout_seconds = DEFAULT_UPLOAD_TIMEOUT_SECONDS
+        self.upload_timeout_seconds = max(0.0, float(upload_timeout_seconds))
+
+        if delete_uploaded_files is None:
+            delete_uploaded_files = _parse_bool_env(
+                "GEMINI_DECISION_DELETE_UPLOADED_FILES", DEFAULT_DELETE_UPLOADED_FILES
+            )
+        self.delete_uploaded_files = bool(delete_uploaded_files)
+        self.upload_poll_interval = max(0.0, float(upload_poll_interval))
+
         self._clients: dict[str, genai.Client] = {}
+        self._upload_cache: dict[tuple[str, str, str], _CachedUploadedFile] = {}
 
     def get_client(self, api_key: str | None = None) -> genai.Client:
         """Return a cached GenAI v1beta client for the resolved API key (HTTP keep-alive)."""
@@ -551,3 +669,301 @@ class DecisionsClient:
 
         assert last_exc is not None
         self._raise_formatted_error(last_exc)
+
+    async def _wait_for_file_active(
+        self,
+        client: Any,
+        file_obj: Any,
+        *,
+        file_name: str,
+        wait_timeout: float | None = None,
+    ) -> Any:
+        """Wait until a Gemini Files API resource transitions from PROCESSING to ACTIVE."""
+        timeout = (
+            self.upload_timeout_seconds
+            if wait_timeout is None
+            else max(0.0, float(wait_timeout))
+        )
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        poll_delay = self.upload_poll_interval
+
+        current = file_obj
+        while True:
+            state = _file_state_name(current)
+            if state == "ACTIVE":
+                return current
+            if state == "FAILED":
+                err = _file_field(current, "error")
+                detail = sanitize_error_message(str(err)) if err else "unknown processing error"
+                raise ToolError(
+                    f"Gemini Files API resource '{file_name}' failed processing: {detail}"
+                )
+            if state != "PROCESSING":
+                raise ToolError(
+                    f"Gemini Files API resource '{file_name}' is in unexpected state '{state}'."
+                )
+
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolError(
+                        f"Timed out waiting for Gemini Files API resource '{file_name}' "
+                        f"to become ACTIVE after {timeout:.1f}s."
+                    )
+                sleep_for = min(poll_delay, remaining)
+            else:
+                sleep_for = poll_delay
+
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
+            poll_delay = min(5.0, max(poll_delay * 1.5, 0.05)) if poll_delay > 0 else 0.0
+
+            try:
+                current = await asyncio.to_thread(client.files.get, name=file_name)
+            except Exception as exc:
+                raise ToolError(
+                    f"Failed while polling Gemini Files API resource '{file_name}': "
+                    f"{sanitize_error_message(str(exc))}"
+                ) from exc
+
+    async def resolve_file_ref(
+        self,
+        file_name: str,
+        *,
+        api_key: str | None = None,
+        wait_timeout: float | None = None,
+    ) -> tuple[str, str, str]:
+        """Resolve a 'files/<id>' reference via client.files.get() and ensure it is ACTIVE."""
+        client = self.get_client(api_key)
+        try:
+            file_obj = await asyncio.to_thread(client.files.get, name=file_name)
+        except Exception as exc:
+            raise ToolError(
+                f"Failed to resolve Gemini Files API resource '{file_name}': "
+                f"{sanitize_error_message(str(exc))}"
+            ) from exc
+
+        file_obj = await self._wait_for_file_active(
+            client, file_obj, file_name=file_name, wait_timeout=wait_timeout
+        )
+        resolved_name = str(_file_field(file_obj, "name") or file_name)
+        uri = _file_field(file_obj, "uri")
+        mime_type = _file_field(file_obj, "mime_type")
+        if not isinstance(uri, str) or not uri.strip():
+            raise ToolError(
+                f"Gemini Files API resource '{resolved_name}' did not return a valid 'uri'."
+            )
+        if not isinstance(mime_type, str) or not mime_type.strip():
+            raise ToolError(
+                f"Gemini Files API resource '{resolved_name}' did not return a valid 'mime_type'."
+            )
+        return resolved_name, uri.strip(), mime_type.strip()
+
+    def evict_cached_file(self, file_name: str) -> None:
+        """Remove any cached upload entry matching the given Files API resource name."""
+        stale_keys = [k for k, entry in self._upload_cache.items() if entry.name == file_name]
+        for key in stale_keys:
+            self._upload_cache.pop(key, None)
+
+    async def upload_file_with_cache(
+        self,
+        path: Path,
+        mime_type: str,
+        *,
+        api_key: str | None = None,
+        delete_after: bool | None = None,
+        bypass_cache: bool = False,
+    ) -> tuple[str, str, str, bool]:
+        """Upload a local file via Gemini Files API, reusing SHA-256 cached uploads when allowed."""
+        resolved_key = resolve_api_key(api_key, self.default_api_key)
+        should_delete = self.delete_uploaded_files if delete_after is None else bool(delete_after)
+        key_fp = _api_key_fingerprint(resolved_key)
+        sha256 = await asyncio.to_thread(_compute_file_sha256, path)
+        cache_key = (sha256, mime_type, key_fp)
+
+        if not should_delete and not bypass_cache:
+            cached = self._upload_cache.get(cache_key)
+            if cached is not None:
+                if cached.expires_at - _CACHE_EXPIRY_BUFFER_SECONDS > time.time():
+                    logger.info(
+                        "Reusing cached Gemini Files API upload '%s' for '%s'",
+                        cached.name,
+                        path.name,
+                    )
+                    return cached.name, cached.uri, cached.mime_type, True
+                self._upload_cache.pop(cache_key, None)
+
+        client = self.get_client(resolved_key)
+        try:
+            file_obj = await asyncio.to_thread(
+                client.files.upload,
+                file=str(path),
+                config={"mime_type": mime_type, "display_name": path.name},
+            )
+        except Exception as exc:
+            raise ToolError(
+                f"Failed to upload '{path.name}' to Gemini Files API: "
+                f"{sanitize_error_message(str(exc))}"
+            ) from exc
+
+        uploaded_name = str(_file_field(file_obj, "name") or path.name)
+        file_obj = await self._wait_for_file_active(client, file_obj, file_name=uploaded_name)
+        uploaded_name = str(_file_field(file_obj, "name") or uploaded_name)
+        uri = _file_field(file_obj, "uri")
+        resolved_mime = str(_file_field(file_obj, "mime_type") or mime_type).strip()
+        if not isinstance(uri, str) or not uri.strip():
+            raise ToolError(
+                f"Gemini Files API upload for '{path.name}' did not return a valid 'uri'."
+            )
+
+        if not should_delete:
+            expires_at = _parse_expiration_epoch(_file_field(file_obj, "expiration_time")) or (
+                time.time() + _DEFAULT_FILES_TTL_SECONDS
+            )
+            self._upload_cache[cache_key] = _CachedUploadedFile(
+                name=uploaded_name,
+                uri=uri.strip(),
+                mime_type=resolved_mime,
+                expires_at=expires_at,
+            )
+
+        return uploaded_name, uri.strip(), resolved_mime, False
+
+    async def delete_files(
+        self,
+        file_names: list[str],
+        *,
+        api_key: str | None = None,
+    ) -> None:
+        """Best-effort delete temporary Files API uploads and evict them from local cache."""
+        if not file_names:
+            return
+        try:
+            client = self.get_client(api_key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Skipping Files API cleanup (client unavailable): %s", exc)
+            return
+
+        for file_name in file_names:
+            self.evict_cached_file(file_name)
+            try:
+                await asyncio.to_thread(client.files.delete, name=file_name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to delete temporary Gemini Files API resource '%s': %s",
+                    file_name,
+                    sanitize_error_message(str(exc)),
+                )
+
+    async def prepare_input(
+        self,
+        plan: InputPlan,
+        *,
+        api_key: str | None = None,
+        bypass_cache: bool = False,
+    ) -> PreparedInput:
+        """Materialize an InputPlan into GenAI content objects, resolving Files API refs and uploads."""
+        materialized: list[Any] = []
+        uploaded_file_names: list[str] = []
+        auto_uploaded: list[dict[str, Any]] = []
+        resolved_files: list[dict[str, Any]] = []
+        remote_uris: list[str] = []
+
+        try:
+            for item in plan.items:
+                if item.transport == "inline_text":
+                    materialized.append(item.content)
+                    continue
+
+                if item.transport == "remote_uri":
+                    materialized.append(item.content)
+                    if item.display_uri:
+                        remote_uris.append(item.display_uri)
+                    continue
+
+                if item.transport == "inline_media":
+                    if item.content is not None:
+                        materialized.append(item.content)
+                    elif item.local_path is not None and item.mime_type:
+                        materialized.append(
+                            _build_media_content(
+                                item.local_path,
+                                item.mime_type,
+                                media_type=item.media_type,
+                                extra_kwargs=item.extra_kwargs,
+                            )
+                        )
+                    else:
+                        raise ToolError(f"Cannot materialize inline media at index {item.index}.")
+                    continue
+
+                if item.transport == "files_api_ref":
+                    assert item.file_name is not None
+                    resolved_name, uri, resolved_mime = await self.resolve_file_ref(
+                        item.file_name, api_key=api_key
+                    )
+                    effective_mime = item.mime_type or resolved_mime
+                    if item.media_type:
+                        _check_mime_matches_media_type(item.media_type, effective_mime)
+                    materialized.append(
+                        build_uri_media_content(
+                            uri,
+                            effective_mime,
+                            media_type=item.media_type,
+                            extra_kwargs=item.extra_kwargs,
+                        )
+                    )
+                    resolved_files.append(
+                        {
+                            "file_name": resolved_name,
+                            "mime_type": effective_mime,
+                        }
+                    )
+                    continue
+
+                if item.transport == "auto_upload":
+                    assert item.local_path is not None and item.mime_type is not None
+                    uploaded_name, uri, resolved_mime, was_cached = (
+                        await self.upload_file_with_cache(
+                            item.local_path,
+                            item.mime_type,
+                            api_key=api_key,
+                            delete_after=self.delete_uploaded_files,
+                            bypass_cache=bypass_cache,
+                        )
+                    )
+                    if self.delete_uploaded_files and not was_cached:
+                        uploaded_file_names.append(uploaded_name)
+                    materialized.append(
+                        build_uri_media_content(
+                            uri,
+                            resolved_mime,
+                            media_type=item.media_type,
+                            extra_kwargs=item.extra_kwargs,
+                        )
+                    )
+                    auto_uploaded.append(
+                        {
+                            "path": str(item.local_path),
+                            "file_name": uploaded_name,
+                            "mime_type": resolved_mime,
+                            "raw_bytes": item.raw_bytes,
+                            "cached": was_cached,
+                        }
+                    )
+                    continue
+
+                raise ToolError(f"Unsupported transport kind '{item.transport}'.")
+        except Exception:
+            if self.delete_uploaded_files and uploaded_file_names:
+                await self.delete_files(uploaded_file_names, api_key=api_key)
+            raise
+
+        input_data: Any = materialized if plan.is_list else materialized[0]
+        return PreparedInput(
+            input_data=input_data,
+            uploaded_file_names=uploaded_file_names,
+            auto_uploaded=auto_uploaded,
+            resolved_files=resolved_files,
+            remote_uris=remote_uris,
+        )

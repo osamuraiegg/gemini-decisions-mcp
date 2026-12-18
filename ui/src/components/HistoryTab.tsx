@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Locale, t } from '../i18n';
 import { RunStats, SavedRun } from '../types';
+import { extractSourceBadges } from './ResultViews';
 
 interface HistoryTabProps {
   locale: Locale;
@@ -222,7 +223,18 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
                       <div style={{ whiteSpace: 'pre-line', maxWidth: 420 }}>
                         {r.summary_text.split('\n')[0]}
                       </div>
-                      {r.label && <span className="subtle">🏷 {r.label}</span>}
+                      <div className="btn-row" style={{ marginTop: 3, flexWrap: 'wrap' }}>
+                        {r.label && <span className="subtle">🏷 {r.label}</span>}
+                        {extractSourceBadges(r).map((b) => (
+                          <span
+                            key={`${r.id}-${b.kind}-${b.detail}`}
+                            className={`badge mono ${b.kind === 'files_api' ? 'info' : b.kind === 'auto_upload' ? 'warning' : ''}`}
+                            title={b.detail}
+                          >
+                            {b.kind === 'files_api' ? '☁️' : b.kind === 'auto_upload' ? '⬆️' : '🌐'} {b.label}
+                          </span>
+                        ))}
+                      </div>
                     </td>
                     <td className="mono">{r.latency_ms.toFixed(0)} ms</td>
                     <td>

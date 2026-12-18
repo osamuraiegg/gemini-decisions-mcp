@@ -1,10 +1,13 @@
 """Gemini Decisions API MCP Server and client toolkit."""
 
 from .client import (
+    DEFAULT_DELETE_UPLOADED_FILES,
     DEFAULT_MAX_RETRIES,
     DEFAULT_MODEL,
     DEFAULT_TIMEOUT_SECONDS,
+    DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     DecisionsClient,
+    PreparedInput,
     load_env_file,
     resolve_api_key,
     resolve_default_model,
@@ -16,30 +19,51 @@ from .formatting import (
     format_score_answer,
 )
 from .mime import (
+    DEFAULT_AUTO_UPLOAD,
     DEFAULT_MAX_INLINE_BYTES,
+    DEFAULT_MAX_UPLOAD_BYTES,
     STRICT_MIME_REGISTRY,
     TEXT_EXTENSIONS,
+    InputPlan,
+    PlannedInputItem,
+    extract_files_api_name,
     normalize_input,
     normalize_input_item,
+    plan_input,
+    resolve_auto_upload,
     resolve_max_inline_bytes,
+    validate_remote_uri,
 )
 from .server import create_server, main
 from .store import DecisionStore, extract_state_metadata, resolve_data_dir
 from .ui_loader import APP_MIME_TYPE, APP_URI, load_app_html
-from .validation import sanitize_error_message, validate_and_normalize_questions
+from .validation import (
+    sanitize_error_message,
+    sanitize_text_secrets,
+    sanitize_url_for_display,
+    validate_and_normalize_questions,
+)
 
 __all__ = [
     "APP_MIME_TYPE",
     "APP_URI",
+    "DEFAULT_AUTO_UPLOAD",
+    "DEFAULT_DELETE_UPLOADED_FILES",
     "DEFAULT_MAX_INLINE_BYTES",
     "DEFAULT_MAX_RETRIES",
+    "DEFAULT_MAX_UPLOAD_BYTES",
     "DEFAULT_MODEL",
     "DEFAULT_TIMEOUT_SECONDS",
+    "DEFAULT_UPLOAD_TIMEOUT_SECONDS",
     "STRICT_MIME_REGISTRY",
     "TEXT_EXTENSIONS",
     "DecisionStore",
     "DecisionsClient",
+    "InputPlan",
+    "PlannedInputItem",
+    "PreparedInput",
     "create_server",
+    "extract_files_api_name",
     "extract_state_metadata",
     "format_answer",
     "format_choice_answer",
@@ -50,10 +74,15 @@ __all__ = [
     "main",
     "normalize_input",
     "normalize_input_item",
+    "plan_input",
     "resolve_api_key",
+    "resolve_auto_upload",
     "resolve_data_dir",
     "resolve_default_model",
     "resolve_max_inline_bytes",
     "sanitize_error_message",
+    "sanitize_text_secrets",
+    "sanitize_url_for_display",
     "validate_and_normalize_questions",
+    "validate_remote_uri",
 ]

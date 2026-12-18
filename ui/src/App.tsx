@@ -99,10 +99,10 @@ function inlinePayloadToRun(p: InlineToolPayload): SavedRun {
   }
 
   return {
-    id: p.run_id || 'inline',
+    id: p.run_id || (p.dry_run || kind === 'dry_run' ? 'dry-run' : 'inline'),
     created_at: p.created_at || new Date().toISOString(),
-    tool_name: `decision_${kind}`,
-    kind,
+    tool_name: kind === 'dry_run' ? 'decision_evaluate' : `decision_${kind}`,
+    kind: p.dry_run ? 'dry_run' : kind,
     model: p.model || 'gemini-decision-2',
     latency_ms: Number(p.latency_ms ?? 0),
     input_tokens: Number(p.usage?.input_tokens ?? 0),
@@ -110,8 +110,12 @@ function inlinePayloadToRun(p: InlineToolPayload): SavedRun {
     state_preview: p.state_preview || '',
     file_paths: p.file_paths || [],
     summary_text: p.summary_text || '',
+    question_count: p.question_count,
     questions: p.questions || {},
     answers,
+    dry_run: p.dry_run || kind === 'dry_run',
+    input_plan: p.input_plan,
+    transport: p.transport,
   };
 }
 
@@ -444,7 +448,7 @@ export const App: React.FC = () => {
         if (run) {
           setPgSeed({
             state: run.file_paths?.[0] || run.state_preview || '',
-            kind: run.kind === 'ensemble' ? 'evaluate' : run.kind,
+            kind: run.kind === 'ensemble' || run.kind === 'dry_run' ? 'evaluate' : run.kind,
             questions: run.questions || {},
           });
           setActiveTab('playground');

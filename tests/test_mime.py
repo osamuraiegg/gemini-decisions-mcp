@@ -14,7 +14,13 @@ from google.genai._gaos.types.interactions import (
 )
 from mcp.server.mcpserver.exceptions import ToolError
 
-from gemini_decisions_mcp.mime import STRICT_MIME_REGISTRY, normalize_input, normalize_input_item
+from gemini_decisions_mcp.mime import (
+    STRICT_MIME_REGISTRY,
+    normalize_input,
+    normalize_input_item,
+    plan_input,
+    validate_remote_uri,
+)
 
 
 def test_strict_mime_office_and_media_files(tmp_path: Path) -> None:
@@ -80,6 +86,12 @@ def test_text_file_and_raw_string(tmp_path: Path) -> None:
     file_item = normalize_input_item(str(py_file))
     assert isinstance(file_item, textcontent.TextContent)
     assert file_item.text == "TIMEOUT = 15\n"
+
+    tsx_file = tmp_path / "App.tsx"
+    tsx_file.write_text("export const App = () => <div />;\n", encoding="utf-8")
+    tsx_item = normalize_input_item(tsx_file)
+    assert isinstance(tsx_item, textcontent.TextContent)
+    assert "<div />" in tsx_item.text
 
     raw_item = normalize_input_item("plain text state")
     assert isinstance(raw_item, textcontent.TextContent)
@@ -194,3 +206,126 @@ def test_long_multiline_text_and_inline_base64_do_not_raise_enametoolong() -> No
     media_dict = {"type": "image", "data": inline_b64, "mime_type": "image/png"}
     normalized = normalize_input_item(media_dict)
     assert normalized == media_dict
+
+
+def test_hybrid_remote_input_disambiguation_and_https_uri_validation() -> None:
+    # Bare https:// URLs stay plain TextContent (safe for phishing/link evaluation)
+    bare_url = "https://phishing.example.com/login.png?token=abc"
+    bare_plan = plan_input(bare_url)
+    assert bare_plan.items[0].transport == "inline_text"
+    assert isinstance(bare_plan.materialize_sync(), textcontent.TextContent)
+
+    # Standalone files/<id> and structured file dicts become files_api_ref
+    ref_plan = plan_input(
+        [
+            "files/abc_123",
+            {"type": "file", "name": "files/def-456"},
+            {
+                "type": "file",
+                "uri": "https://generativelanguage.googleapis.com/v1beta/files/ghi789",
+            },
+            {"type": "video", "uri": "files/vid001", "resolution": "low"},
+        ]
+    )
+    assert [it.transport for it in ref_plan.items] == [
+        "files_api_ref",
+        "files_api_ref",
+        "files_api_ref",
+        "files_api_ref",
+    ]
+    assert [it.file_name for it in ref_plan.items] == [
+        "files/abc_123",
+        "files/def-456",
+        "files/ghi789",
+        "files/vid001",
+    ]
+    assert ref_plan.items[3].extra_kwargs == {"resolution": "low"}
+
+    # Structured HTTPS media dicts infer strict MIME from extension and redact signed query params
+    remote_plan = plan_input(
+        [
+            {
+                "type": "document",
+                "uri": "https://storage.googleapis.com/bucket/sheet.xlsx?X-Goog-Signature=secret123",
+                "resolution": "low",
+            },
+            {
+                "type": "image",
+                "uri": "https://cdn.example.com/opaque-asset-id?sig=topsecret",
+            },
+        ]
+    )
+    assert [it.transport for it in remote_plan.items] == ["remote_uri", "remote_uri"]
+    assert remote_plan.items[0].mime_type == STRICT_MIME_REGISTRY[".xlsx"]
+    assert "secret123" not in (remote_plan.items[0].display_uri or "")
+    assert remote_plan.items[0].display_uri == "https://storage.googleapis.com/bucket/sheet.xlsx?[REDACTED]"
+    assert remote_plan.items[1].mime_type is None
+    assert "topsecret" not in (remote_plan.items[1].display_uri or "")
+
+    materialized = remote_plan.materialize_sync()
+    assert isinstance(materialized[0], documentcontent.DocumentContent)
+    assert materialized[0].uri.startswith("https://storage.googleapis.com/bucket/sheet.xlsx?")
+    assert materialized[0].mime_type == STRICT_MIME_REGISTRY[".xlsx"]
+    assert isinstance(materialized[1], imagecontent.ImageContent)
+    assert materialized[1].mime_type is None
+
+
+@pytest.mark.parametrize(
+    "bad_uri",
+    [
+        "http://example.com/image.png",
+        "file:///etc/passwd",
+        "ftp://example.com/doc.pdf",
+        "https://user:pass@example.com/doc.pdf",
+        "https://localhost/secret.png",
+        "https://127.0.0.1/secret.png",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.5/internal.pdf",
+        "https://[::1]/secret.png",
+        "https://service.internal/report.pdf",
+    ],
+)
+def test_validate_remote_uri_rejects_unsafe_urls(bad_uri: str) -> None:
+    with pytest.raises(ToolError):
+        validate_remote_uri(bad_uri)
+
+
+def test_remote_media_dict_rejects_conflicting_fields_and_mime_mismatch() -> None:
+    with pytest.raises(ToolError, match="cannot specify both"):
+        plan_input({"type": "image", "data": "abc", "uri": "https://example.com/a.png"})
+
+    with pytest.raises(ToolError, match="requires either 'data' or 'uri'"):
+        plan_input({"type": "image"})
+
+    with pytest.raises(ToolError, match="does not match content type 'image'"):
+        plan_input({"type": "image", "uri": "https://example.com/report.pdf"})
+
+    with pytest.raises(ToolError, match="Invalid Files API reference"):
+        plan_input({"type": "file", "name": "not-a-file-ref"})
+
+
+def test_plan_input_promotes_largest_local_files_to_auto_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small_png = tmp_path / "small.png"
+    big_pdf = tmp_path / "big.pdf"
+    small_png.write_bytes(b"\x89PNG" + b"a" * 200)  # ~272B base64
+    big_pdf.write_bytes(b"%PDF" + b"b" * 900)  # ~1208B base64
+
+    plan = plan_input([small_png, big_pdf], max_inline_bytes=1000, auto_upload=True)
+    assert plan.items[0].transport == "inline_media"
+    assert plan.items[1].transport == "auto_upload"
+    assert plan.total_inline_bytes <= 1000
+    assert len(plan.auto_upload_items) == 1
+    assert plan.auto_upload_items[0].local_path == big_pdf
+
+    # Disabling auto-upload via env raises inline budget error
+    monkeypatch.setenv("GEMINI_DECISION_AUTO_UPLOAD", "false")
+    with pytest.raises(ToolError, match="exceeds the inline payload limit"):
+        plan_input([small_png, big_pdf], max_inline_bytes=1000)
+
+    # Enforces Files API maximum upload size guard
+    monkeypatch.setenv("GEMINI_DECISION_AUTO_UPLOAD", "true")
+    monkeypatch.setattr("gemini_decisions_mcp.mime.DEFAULT_MAX_UPLOAD_BYTES", 500)
+    with pytest.raises(ToolError, match="maximum upload size"):
+        plan_input(big_pdf, max_inline_bytes=100)

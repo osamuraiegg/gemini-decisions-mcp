@@ -215,3 +215,5 @@ Follow these official Decisions API best practices to keep probabilities well-ca
 - **Check `confidence` before automating**: On `choice` and `score`, fall back to human review or a safer default when `confidence < 0.6`.
 - **Prefer positive phrasing**: Ask `"Is the tier Gold?"` and invert in code (`1 - p`) rather than negated questions like `"Is the tier NOT Gold?"`.
 - **Avoid extreme hard-coded cutoffs**: Although `gemini-decision-2` spans `[0, 1]`, prefer practical thresholds (e.g. `0.75–0.90` / `0.10–0.25`) tuned on representative samples rather than `>= 0.99`.
+- **Handle safety blocks without retrying verbatim**: If a tool raises a `ToolError` reporting `block_reason` (`prompt_feedback`) or a safety filter block code (`safety`, `prohibited_content`, `jailbreak`, etc.), do not retry the identical request—redact or rephrase the input/question instead.
+- **Respect pre-flight limits**: Question IDs must match `[A-Za-z0-9_-]{1,64}` (up to 1,000 questions), `choice`/`score` require 2–255 criteria, empty files/blank states are rejected locally, and cumulative inline payloads default to a 20 MiB base64-adjusted cap (`GEMINI_DECISION_MAX_INLINE_BYTES`).

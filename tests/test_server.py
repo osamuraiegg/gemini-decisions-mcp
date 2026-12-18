@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+try:
+    import httpx
+except ImportError:
+    import httpx2 as httpx  # type: ignore[no-redef]
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -280,3 +286,342 @@ async def test_decisions_client_retries_on_429_and_surfaces_friendly_error() -> 
         pytest.raises(ToolError, match="rate limit reached"),
     ):
         await dc_fail.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+
+
+@pytest.mark.asyncio
+async def test_prompt_feedback_and_missing_answers_raise_tool_error(tmp_path: Path) -> None:
+    blocked_response = SimpleNamespace(
+        answers={},
+        prompt_feedback=SimpleNamespace(
+            block_reason=SimpleNamespace(value="safety"),
+            block_reason_message="Input triggered safety policy",
+        ),
+        usage=SimpleNamespace(total_input_tokens=42),
+    )
+    server = create_server(default_api_key="dummy-key", data_dir=tmp_path)
+
+    with (
+        patch.object(
+            DecisionsClient, "create_decision", new=AsyncMock(return_value=blocked_response)
+        ),
+        pytest.raises(
+            ToolError,
+            match="block_reason=safety.*Re-sending the same input will not succeed",
+        ),
+    ):
+        await server.call_tool(
+            "decision_noul",
+            {"state": "sensitive content", "instructions": "Is this allowed?"},
+        )
+
+    # No run should have been stored for a blocked call
+    board = await server.call_tool("open_decisions_board", {})
+    assert board.structured_content["stats"]["total_runs"] == 0
+
+    # Missing answer without prompt_feedback must also fail rather than fabricate 0.0
+    empty_response = SimpleNamespace(
+        answers={},
+        prompt_feedback=None,
+        usage=SimpleNamespace(total_input_tokens=12),
+    )
+    with (
+        patch.object(
+            DecisionsClient, "create_decision", new=AsyncMock(return_value=empty_response)
+        ),
+        pytest.raises(ToolError, match="returned no answer"),
+    ):
+        await server.call_tool(
+            "decision_noul",
+            {"state": "some text", "instructions": "Valid?"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_client_safety_block_400_is_not_retried() -> None:
+    calls = 0
+
+    class SafetyBlockError(Exception):
+        status_code = 400
+        body = '{"error": {"code": "jailbreak", "message": "Prompt injection blocked"}}'
+
+    def blocked_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise SafetyBlockError("Status 400")
+
+    fake_client = SimpleNamespace(decisions=SimpleNamespace(create=blocked_create))
+    dc = DecisionsClient(default_api_key="dummy", max_retries=3, retry_base_delay=0.0)
+    with (
+        patch.object(dc, "get_client", return_value=fake_client),
+        pytest.raises(ToolError, match="blocked the request by safety filter.*code=jailbreak"),
+    ):
+        await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_client_retries_5xx_408_and_connection_errors() -> None:
+    calls = 0
+    seen_timeouts: list[float] = []
+
+    class Transient503Error(Exception):
+        status_code = 503
+
+    def flaky_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        if "timeout" in kwargs:
+            seen_timeouts.append(kwargs["timeout"])
+        if calls == 1:
+            raise Transient503Error("Service Unavailable")
+        if calls == 2:
+            raise ConnectionResetError("Keep-alive connection closed by peer")
+        return SimpleNamespace(answers={}, usage=SimpleNamespace(total_input_tokens=5))
+
+    fake_client = SimpleNamespace(decisions=SimpleNamespace(create=flaky_create))
+    dc = DecisionsClient(
+        default_api_key="dummy",
+        max_retries=2,
+        retry_base_delay=0.0,
+        timeout_seconds=12.0,
+    )
+    with patch.object(dc, "get_client", return_value=fake_client):
+        res = await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+        assert res.usage.total_input_tokens == 5
+        assert calls == 3
+        assert len(seen_timeouts) == 3
+        assert all(0 < t <= 12.0 for t in seen_timeouts)
+
+    # Connection error retries can be disabled
+    conn_calls = 0
+
+    def always_reset(**kwargs):
+        nonlocal conn_calls
+        conn_calls += 1
+        raise ConnectionResetError("reset")
+
+    fake_reset_client = SimpleNamespace(decisions=SimpleNamespace(create=always_reset))
+    dc_no_conn = DecisionsClient(
+        default_api_key="dummy",
+        max_retries=3,
+        retry_base_delay=0.0,
+        retry_connection_errors=False,
+    )
+    with (
+        patch.object(dc_no_conn, "get_client", return_value=fake_reset_client),
+        pytest.raises(ToolError, match="transient network/timeout error"),
+    ):
+        await dc_no_conn.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+    assert conn_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_client_retry_after_honored_and_aborts_when_exceeding_budget() -> None:
+    calls = 0
+
+    class RateLimitWithRetryAfter(Exception):
+        status_code = 429
+
+        def __init__(self, retry_after: str) -> None:
+            super().__init__("429 Too Many Requests AIzaSySecretKey1234567890abcdef")
+            self.raw_response = SimpleNamespace(status_code=429, headers={"Retry-After": retry_after})
+
+    def too_long_retry_after(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise RateLimitWithRetryAfter("60")
+
+    fake_client = SimpleNamespace(decisions=SimpleNamespace(create=too_long_retry_after))
+    dc = DecisionsClient(
+        default_api_key="dummy",
+        max_retries=3,
+        retry_base_delay=0.0,
+        timeout_seconds=5.0,
+    )
+    with (
+        patch.object(dc, "get_client", return_value=fake_client),
+        pytest.raises(ToolError) as exc_info,
+    ):
+        await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+    assert calls == 1
+    msg = str(exc_info.value)
+    assert "Retry-After 60.0s exceeds remaining timeout budget" in msg
+    assert "AIzaSySecretKey" not in msg
+    assert "[REDACTED_API_KEY]" in msg
+
+
+@pytest.mark.asyncio
+async def test_server_preflight_validation_blocks_api_call_and_normalizes_choice_none(
+    tmp_path: Path,
+) -> None:
+    mock_create = AsyncMock(
+        return_value=SimpleNamespace(
+            answers={
+                "choice": SimpleNamespace(
+                    value="network",
+                    probabilities={"network": 0.85, "db": 0.15},
+                    confidence=0.85,
+                )
+            },
+            usage=SimpleNamespace(total_input_tokens=20),
+        )
+    )
+    server = create_server(default_api_key="dummy-key", data_dir=tmp_path)
+
+    with patch.object(DecisionsClient, "create_decision", new=mock_create):
+        # Invalid question fails before API call
+        with pytest.raises(ToolError, match="Invalid question ID"):
+            await server.call_tool(
+                "decision_evaluate",
+                {
+                    "state": "some logs",
+                    "questions": {"bad id!": {"type": "noul", "instructions": "Check?"}},
+                },
+            )
+        assert mock_create.await_count == 0
+
+        # Choice criteria with None values is normalized transparently and persisted cleanly
+        ok_res = await server.call_tool(
+            "decision_choice",
+            {
+                "state": "ECONNREFUSED",
+                "instructions": "Classify error",
+                "criteria": {"network": None, "db": None},
+            },
+        )
+        assert not ok_res.is_error
+        sent_q = mock_create.await_args_list[0].kwargs["questions"]["choice"]
+        assert sent_q["criteria"] == {"network": "network", "db": "db"}
+        assert ok_res.structured_content["questions"]["choice"]["criteria"] == {
+            "network": "network",
+            "db": "db",
+        }
+        stored_run = await server.call_tool(
+            "app_get_run", {"run_id": ok_res.structured_content["run_id"]}
+        )
+        assert stored_run.structured_content["run"]["questions"]["choice"]["criteria"] == {
+            "network": "network",
+            "db": "db",
+        }
+
+
+@pytest.mark.asyncio
+async def test_client_retry_after_within_budget_delta_and_http_date() -> None:
+    calls = 0
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    class RetryAfter429(Exception):
+        status_code = 429
+
+        def __init__(self, header_val: str) -> None:
+            super().__init__("429 Too Many Requests")
+            self.raw_response = SimpleNamespace(status_code=429, headers={"Retry-After": header_val})
+
+    future_http_date = format_datetime(datetime.now(UTC) + timedelta(seconds=2), usegmt=True)
+
+    def flaky_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RetryAfter429("1.5")
+        if calls == 2:
+            raise RetryAfter429(future_http_date)
+        return SimpleNamespace(answers={}, usage=SimpleNamespace(total_input_tokens=9))
+
+    fake_client = SimpleNamespace(decisions=SimpleNamespace(create=flaky_create))
+    dc = DecisionsClient(
+        default_api_key="dummy",
+        max_retries=2,
+        retry_base_delay=0.5,
+        timeout_seconds=15.0,
+    )
+    with (
+        patch.object(dc, "get_client", return_value=fake_client),
+        patch("gemini_decisions_mcp.client.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        res = await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+        assert res.usage.total_input_tokens == 9
+        assert calls == 3
+        assert len(slept) == 2
+        assert slept[0] == pytest.approx(1.5, abs=0.01)
+        assert 0.5 <= slept[1] <= 3.0
+
+
+@pytest.mark.asyncio
+async def test_client_retries_408_and_real_httpx_errors() -> None:
+    calls = 0
+
+    class Timeout408Error(Exception):
+        status_code = 408
+
+    def flaky_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise Timeout408Error("Request Timeout")
+        if calls == 2:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if calls == 3:
+            raise httpx.ReadTimeout("timed out")
+        return SimpleNamespace(answers={}, usage=SimpleNamespace(total_input_tokens=7))
+
+    fake_client = SimpleNamespace(decisions=SimpleNamespace(create=flaky_create))
+    dc = DecisionsClient(
+        default_api_key="dummy",
+        max_retries=3,
+        retry_base_delay=0.0,
+        timeout_seconds=15.0,
+    )
+    with patch.object(dc, "get_client", return_value=fake_client):
+        res = await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+        assert res.usage.total_input_tokens == 7
+        assert calls == 4
+
+
+@pytest.mark.asyncio
+async def test_client_aborts_when_backoff_exceeds_remaining_budget() -> None:
+    calls = 0
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    class Server502Error(Exception):
+        status_code = 502
+
+    def always_502(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise Server502Error("Bad Gateway")
+
+    fake_client = SimpleNamespace(decisions=SimpleNamespace(create=always_502))
+    # Base backoff (2.0s * [0.75..1.0] >= 1.5s) exceeds tight 0.5s timeout budget
+    dc = DecisionsClient(
+        default_api_key="dummy",
+        max_retries=3,
+        retry_base_delay=2.0,
+        retry_max_delay=4.0,
+        timeout_seconds=0.5,
+    )
+    with (
+        patch.object(dc, "get_client", return_value=fake_client),
+        patch("gemini_decisions_mcp.client.asyncio.sleep", side_effect=fake_sleep),
+        pytest.raises(ToolError, match="timeout budget of 0.5s exhausted"),
+    ):
+        await dc.create_decision(input_data="hi", questions={"q": {"type": "noul", "instructions": "ok?"}})
+    assert calls == 1
+    assert slept == []
+
+
+def test_decisions_client_env_var_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_DECISION_MAX_RETRIES", "4")
+    monkeypatch.setenv("GEMINI_DECISION_TIMEOUT", "22.5")
+    monkeypatch.setenv("GEMINI_DECISION_RETRY_CONNECTION_ERRORS", "false")
+
+    dc = DecisionsClient(default_api_key="dummy")
+    assert dc.max_retries == 4
+    assert dc.timeout_seconds == 22.5
+    assert dc.retry_connection_errors is False

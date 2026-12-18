@@ -211,7 +211,7 @@ Google AI Pro を契約している場合、Google Developer Program 特典と�
 | `decision_evaluate` | 並列バッチ評価 (最大 1,000 問) | 同一のマルチモーダル `state` に対し複数種類の質問を 1 パスで一括評価し、`answers`、`latency_ms`、`usage` を返却。 |
 | `open_decisions_board` | 対話型 MCP App UI | サイドペイン（`aux_pane`）の監査ボード、または左サイドバー全画面（`global`）の履歴・実験ワークベンチを起動（引数省略可）。 |
 
-すべてのツールで、引数 `state` にローカルファイルパス、テキスト、JSON オブジェクト、およびそれらの混在配列を直接渡せます。`noul` 質問の `criteria` に短縮キー（`true`/`false` や `yes`/`no`）が渡された場合も、自動的に Decisions API 正式キーの `true_description`/`false_description` へ正規化されます。
+すべてのツールで、引数 `state` にローカルファイルパス、テキスト、JSON オブジェクト、およびそれらの混在配列を直接渡せます。API 送信前に、Question ID 形式（`[A-Za-z0-9_-]{1,64}`）・`criteria` 件数（`2〜255`）・空ファイル／空白入力・累積インライン上限（既定 `20 MB` / base64 換算）をローカル検証しつつ、軽微な表記揺れ（`noul` の `true`/`false`・`yes`/`no` 短縮キー、単数形 `instruction`、`choice` の `None` 値）は透過的に正規化します。また、`prompt_feedback.block_reason` や HTTP 400 の安全性ブロック、回答欠損が発生した場合は `0.0` にフォールバックせず、非リトライの `ToolError` として明示的に通知します。
 
 これに加え、モデル非公開の UI 専用ツール 9 種（`visibility: ["app"]`: `app_list_runs`, `app_get_run`, `app_delete_run`, `app_clear_runs`, `app_rerun_decision`, `app_run_ensemble`, `app_list_presets`, `app_save_preset`, `app_delete_preset`）が MCP App UI からの履歴操作・What-if 再評価・N 回アンサンブル実行・プリセット管理を担います。
 
@@ -321,6 +321,20 @@ Office 文書やメディアファイルを Decisions API に渡す際、MIME �
 | 全体 (`total` / ウォーム 10 回) | 162.1 ms | **280.8 ms** | 346.6 ms | 好条件時の別試行では最小 `149.8 ms` / 中央値 `167.1 ms` |
 
 `DecisionsClient` は API キー単位で `genai.Client` をキャッシュし、MCP サーバー稼働中（Antigravity 等を開いている間）は HTTP Keep-Alive により通信オーバーヘッドを約 6〜10 ms に維持します（アプリ終了・MCP 再起動で自動切断されます）。全体の 150〜350 ms 帯の揺らぎは Google 側の 1 リクエストごとの振り分けと負荷によるものです。
+
+### 耐障害性・リトライ・環境変数
+
+`DecisionsClient` は一時的な `408` / `429` / `5XX` および Keep-Alive アイドル切断に対して全体タイムアウト予算内でジッター付き指数バックオフリトライを行い、`Retry-After` ヘッダを尊重します（残り予算を超える場合は即座に中断）。HTTP 400 の安全性ブロックはリトライせず即座にエラー返却し、すべてのエラーメッセージから API キー・署名付き URL の秘密クエリ・長大な base64 文字列を自動でマスクします。
+
+| 環境変数 | デフォルト | 用途 |
+| :--- | :--- | :--- |
+| `GEMINI_API_KEY` | *(必須)* | Google AI Studio API キー（未設定時は `.env` または `~/.gemini/config/.env` を参照）。 |
+| `GEMINI_DECISION_MODEL` | `gemini-decision-2` | デフォルトモデル（呼び出し時の `model` 引数で上書き可能）。 |
+| `GEMINI_DECISION_MAX_RETRIES` | `2` | `408`/`429`/`5XX`/接続断に対する最大リトライ回数。 |
+| `GEMINI_DECISION_TIMEOUT` | `15.0` | 1 呼び出しあたりの全体タイムアウト予算（秒）。各試行および `Retry-After` 判定に適用。 |
+| `GEMINI_DECISION_RETRY_CONNECTION_ERRORS` | `true` | ネットワーク断・Keep-Alive 切断時の自動リトライ有効化（`true`/`false`）。 |
+| `GEMINI_DECISION_MAX_INLINE_BYTES` | `20971520` (20 MiB) | 累積インライン入力の上限バイト数（base64 換算、`0` で事前チェック無効化）。 |
+| `GEMINI_DECISIONS_DATA_DIR` | `~/.local/share/gemini-decisions-mcp` | SQLite 履歴・プリセットの保存ディレクトリ（`--data-dir` でも指定可）。 |
 
 ---
 

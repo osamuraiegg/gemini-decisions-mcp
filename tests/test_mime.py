@@ -134,3 +134,63 @@ def test_normalize_input_list(tmp_path: Path) -> None:
     items = normalize_input(["Header", md_file, {"key": "value"}])
     assert len(items) == 3
     assert all(isinstance(elem, textcontent.TextContent) for elem in items)
+
+
+def test_rejects_empty_files_and_blank_state(tmp_path: Path) -> None:
+    empty_pdf = tmp_path / "empty.pdf"
+    empty_pdf.write_bytes(b"")
+    with pytest.raises(ToolError, match="empty \\(0 bytes\\)"):
+        normalize_input_item(empty_pdf)
+
+    blank_txt = tmp_path / "blank.txt"
+    blank_txt.write_text("   \n\t  ", encoding="utf-8")
+    with pytest.raises(ToolError, match="empty or whitespace-only"):
+        normalize_input_item(blank_txt)
+
+    with pytest.raises(ToolError, match="empty or whitespace-only"):
+        normalize_input("   \n")
+
+    with pytest.raises(ToolError, match="list cannot be empty"):
+        normalize_input([])
+
+    with pytest.raises(ToolError, match="dict cannot be empty"):
+        normalize_input({})
+
+    with pytest.raises(ToolError, match="empty or whitespace-only"):
+        normalize_input({"type": "text", "text": "  "})
+
+
+def test_enforces_inline_byte_budget_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    img_a.write_bytes(b"\x89PNG" + b"x" * 600)
+    img_b.write_bytes(b"\x89PNG" + b"y" * 600)
+
+    # Single file base64 size (~808 bytes) fits under 1000, but two files (~1616 bytes) exceed it
+    assert normalize_input(img_a, max_inline_bytes=1000) is not None
+    with pytest.raises(ToolError, match="exceeds the inline payload limit"):
+        normalize_input([img_a, img_b], max_inline_bytes=1000)
+
+    # Environment variable override
+    monkeypatch.setenv("GEMINI_DECISION_MAX_INLINE_BYTES", "500")
+    with pytest.raises(ToolError, match="exceeds the inline payload limit"):
+        normalize_input(img_a)
+
+    # Setting 0 disables the cap
+    monkeypatch.setenv("GEMINI_DECISION_MAX_INLINE_BYTES", "0")
+    assert normalize_input([img_a, img_b]) is not None
+
+
+def test_long_multiline_text_and_inline_base64_do_not_raise_enametoolong() -> None:
+    long_text = "Phase 1 specification summary:\n" + ("requirement detail " * 80)
+    text_item = normalize_input_item(long_text)
+    assert isinstance(text_item, textcontent.TextContent)
+    assert text_item.text == long_text
+
+    # Inline base64 string > 255 bytes in a structured media dict must not trigger OSError(ENAMETOOLONG)
+    inline_b64 = "A" * 500
+    media_dict = {"type": "image", "data": inline_b64, "mime_type": "image/png"}
+    normalized = normalize_input_item(media_dict)
+    assert normalized == media_dict

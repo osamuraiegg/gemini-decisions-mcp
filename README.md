@@ -208,7 +208,7 @@ All tools default to `gemini-decision-2` (overridable via `GEMINI_DECISION_MODEL
 | `decision_evaluate` | Parallel Batch (up to 1,000) | Evaluates multiple typed questions over a shared multimodal `state` in one pass, returning `answers`, `latency_ms`, and `usage`. |
 | `open_decisions_board` | Interactive MCP App UI | Opens the Gemini Decisions Audit Board (`aux_pane` side pane) or full-page History & Experiment Workbench (`global` sidebar). All arguments optional. |
 
-All tools accept a file path, plain text, JSON dict, or mixed list of paths and strings in `state`. For `noul` questions, shorthand `criteria` keys (`true`/`false`, `yes`/`no`) are automatically normalized to the Decisions API's `true_description`/`false_description` fields.
+All tools accept a file path, plain text, JSON dict, or mixed list of paths and strings in `state`. Before sending a request, the server validates question IDs (`[A-Za-z0-9_-]{1,64}`), criteria counts (`2–255`), non-empty files/text, and the cumulative inline payload budget (default `20 MB` base64-adjusted), while transparently normalizing harmless shorthand (`noul` `true`/`false` or `yes`/`no` criteria, singular `instruction`, and `None` choice descriptions). If the API blocks input via `prompt_feedback.block_reason` or HTTP 400 safety codes, or omits an expected answer, tools raise a non-retryable `ToolError` rather than fabricating a fallback `0.0` score.
 
 In addition, 9 app-only tools (`visibility: ["app"]`, hidden from the LLM) power the MCP App UI directly (`app_list_runs`, `app_get_run`, `app_delete_run`, `app_clear_runs`, `app_rerun_decision`, `app_run_ensemble`, `app_list_presets`, `app_save_preset`, `app_delete_preset`).
 
@@ -318,6 +318,20 @@ To isolate local/network overhead from Google's backend processing, 10 consecuti
 | End-to-End Total (10 warm calls) | 162.1 ms | **280.8 ms** | 346.6 ms | Separate optimal warm run measured min `149.8 ms` / median `167.1 ms` |
 
 `DecisionsClient` caches `genai.Client` per API key so the connection stays warm (~6–10 ms network+local overhead) while the MCP server is running (closing the host app closes the stdio server cleanly). Any fluctuation between ~150 ms and ~350 ms reflects Google's per-request backend routing and serving load (`Server-Timing` duration).
+
+### Reliability, Retries & Environment Variables
+
+`DecisionsClient` applies jittered exponential backoff across transient `408` / `429` / `5XX` responses and idle HTTP Keep-Alive disconnects within a bounded timeout budget, honors HTTP `Retry-After` headers (aborting immediately when `Retry-After` exceeds the remaining budget), never retries HTTP 400 safety blocks, and redacts API keys, signed URL query secrets, and large base64 blobs from error messages.
+
+| Environment Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `GEMINI_API_KEY` | *(required)* | Google AI Studio API key (falls back to `.env` or `~/.gemini/config/.env`). |
+| `GEMINI_DECISION_MODEL` | `gemini-decision-2` | Default Decisions API model (overridable per call via `model`). |
+| `GEMINI_DECISION_MAX_RETRIES` | `2` | Maximum retry attempts for transient `408`/`429`/`5XX`/connection errors. |
+| `GEMINI_DECISION_TIMEOUT` | `15.0` | Total per-call timeout budget in seconds (also enforced per attempt and against `Retry-After`). |
+| `GEMINI_DECISION_RETRY_CONNECTION_ERRORS` | `true` | Retry transient network/Keep-Alive disconnects (`true`/`false`). |
+| `GEMINI_DECISION_MAX_INLINE_BYTES` | `20971520` (20 MiB) | Cumulative base64-adjusted inline payload budget (`0` disables pre-flight cap). |
+| `GEMINI_DECISIONS_DATA_DIR` | `~/.local/share/gemini-decisions-mcp` | Directory for SQLite run history and presets (or pass `--data-dir`). |
 
 ---
 

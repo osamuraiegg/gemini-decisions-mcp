@@ -19,6 +19,7 @@ from .formatting import format_answer, get_field
 from .mime import normalize_input
 from .store import DecisionStore
 from .ui_loader import APP_MIME_TYPE, APP_URI, load_app_html
+from .validation import sanitize_error_message, validate_and_normalize_questions
 
 INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
 BOARD_UI_META: dict[str, Any] = {
@@ -228,33 +229,8 @@ def _tool_result(summary_text: str, payload: dict[str, Any]) -> CallToolResult:
 
 
 def _normalize_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Normalize question definitions for Google Gemini Decisions API compatibility.
-
-    In particular, ``noul`` questions expect ``true_description`` / ``false_description``
-    inside ``criteria``. Map common shorthand keys (``true``/``false``, ``yes``/``no``)
-    transparently so callers and saved templates do not fail with HTTP 400.
-    """
-    normalized: dict[str, dict[str, Any]] = {}
-    for q_id, raw_cfg in questions.items():
-        cfg = dict(raw_cfg)
-        if cfg.get("type") == "noul" and isinstance(cfg.get("criteria"), dict):
-            raw_criteria = cfg["criteria"]
-            mapped: dict[str, str] = {}
-            for key, val in raw_criteria.items():
-                if val is None:
-                    continue
-                if key in ("true", "yes", "true_description"):
-                    mapped["true_description"] = str(val)
-                elif key in ("false", "no", "false_description"):
-                    mapped["false_description"] = str(val)
-                else:
-                    mapped[str(key)] = str(val)
-            if mapped:
-                cfg["criteria"] = mapped
-            else:
-                cfg.pop("criteria", None)
-        normalized[q_id] = cfg
-    return normalized
+    """Validate and normalize question definitions for Decisions API compatibility."""
+    return validate_and_normalize_questions(questions)
 
 
 def create_server(
@@ -294,8 +270,8 @@ def create_server(
         api_key: str | None = None,
     ) -> dict[str, Any]:
         resolved_model = resolve_default_model(model)
-        normalized_input = normalize_input(state)
         normalized_questions = _normalize_questions(questions)
+        normalized_input = normalize_input(state)
         started = time.perf_counter()
         res = await decisions_client.create_decision(
             input_data=normalized_input,
@@ -305,16 +281,42 @@ def create_server(
         )
         latency_ms = round((time.perf_counter() - started) * 1000, 1)
 
-        raw_answers = get_field(res, "answers", {})
+        prompt_feedback = get_field(res, "prompt_feedback", None)
+        block_reason = (
+            get_field(prompt_feedback, "block_reason", None)
+            if prompt_feedback is not None
+            else None
+        )
+        if block_reason:
+            reason_str = str(getattr(block_reason, "value", block_reason))
+            block_msg = get_field(prompt_feedback, "block_reason_message", None)
+            detail = f": {sanitize_error_message(str(block_msg))}" if block_msg else ""
+            raise ToolError(
+                f"Gemini Decisions API blocked the input (block_reason={reason_str}{detail}). "
+                "No decision answers were returned. Re-sending the same input will not succeed; "
+                "revise or redact the input or question."
+            )
+
+        raw_answers = get_field(res, "answers", None) or {}
         formatted_answers: dict[str, Any] = {}
-        for q_id, q_cfg in questions.items():
+        missing_ids: list[str] = []
+        for q_id, q_cfg in normalized_questions.items():
             q_type = q_cfg.get("type", "unknown")
             ans_obj = (
                 raw_answers.get(q_id)
                 if isinstance(raw_answers, dict)
                 else getattr(raw_answers, q_id, None)
             )
+            if ans_obj is None:
+                missing_ids.append(q_id)
+                continue
             formatted_answers[q_id] = format_answer(q_type, ans_obj)
+
+        if missing_ids:
+            raise ToolError(
+                f"Gemini Decisions API returned no answer for question(s): {missing_ids}. "
+                "The response may have been filtered or incomplete; refusing to fabricate fallback scores."
+            )
 
         raw_usage = get_field(res, "usage", {})
         usage = {
@@ -330,6 +332,7 @@ def create_server(
 
         return {
             "answers": formatted_answers,
+            "questions": normalized_questions,
             "usage": usage,
             "latency_ms": latency_ms,
             "model": resolved_model,
@@ -349,8 +352,9 @@ def create_server(
             model=model,
             api_key=api_key,
         )
+        normalized_questions = eval_res["questions"]
         summary = _summarize_evaluate(
-            questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
+            normalized_questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
         )
         stored = store.save_run(
             tool_name=tool_name,
@@ -360,7 +364,7 @@ def create_server(
             input_tokens=eval_res["usage"]["input_tokens"],
             input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
-            questions=questions,
+            questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
             label=label,
@@ -371,7 +375,7 @@ def create_server(
             "run_id": stored["id"],
             "created_at": stored["created_at"],
             "answers": eval_res["answers"],
-            "questions": questions,
+            "questions": normalized_questions,
             "state_preview": stored["state_preview"],
             "file_paths": stored["file_paths"],
             "summary_text": summary,
@@ -403,6 +407,7 @@ def create_server(
             model=model,
             api_key=api_key,
         )
+        normalized_questions = eval_res["questions"]
         answer = eval_res["answers"].get(question_id, {})
         summary = _summarize_noul(question_id, answer, eval_res["usage"], eval_res["latency_ms"])
         stored = store.save_run(
@@ -413,7 +418,7 @@ def create_server(
             input_tokens=eval_res["usage"]["input_tokens"],
             input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
-            questions=questions,
+            questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
         )
@@ -427,7 +432,7 @@ def create_server(
             "is_likely": answer.get("is_likely", False),
             "confidence": answer.get("confidence", 0.0),
             "answers": eval_res["answers"],
-            "questions": questions,
+            "questions": normalized_questions,
             "state_preview": stored["state_preview"],
             "file_paths": stored["file_paths"],
             "summary_text": summary,
@@ -457,6 +462,7 @@ def create_server(
             model=model,
             api_key=api_key,
         )
+        normalized_questions = eval_res["questions"]
         answer = eval_res["answers"].get(question_id, {})
         summary = _summarize_choice(question_id, answer, eval_res["usage"], eval_res["latency_ms"])
         stored = store.save_run(
@@ -467,7 +473,7 @@ def create_server(
             input_tokens=eval_res["usage"]["input_tokens"],
             input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
-            questions=questions,
+            questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
         )
@@ -481,7 +487,7 @@ def create_server(
             "confidence": answer.get("confidence", 0.0),
             "probabilities": answer.get("probabilities", {}),
             "answers": eval_res["answers"],
-            "questions": questions,
+            "questions": normalized_questions,
             "state_preview": stored["state_preview"],
             "file_paths": stored["file_paths"],
             "summary_text": summary,
@@ -511,6 +517,7 @@ def create_server(
             model=model,
             api_key=api_key,
         )
+        normalized_questions = eval_res["questions"]
         answer = eval_res["answers"].get(question_id, {})
         summary = _summarize_score(question_id, answer, eval_res["usage"], eval_res["latency_ms"])
         stored = store.save_run(
@@ -521,7 +528,7 @@ def create_server(
             input_tokens=eval_res["usage"]["input_tokens"],
             input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
-            questions=questions,
+            questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
         )
@@ -536,7 +543,7 @@ def create_server(
             "legend": answer.get("legend", {}),
             "probabilities": answer.get("probabilities", {}),
             "answers": eval_res["answers"],
-            "questions": questions,
+            "questions": normalized_questions,
             "state_preview": stored["state_preview"],
             "file_paths": stored["file_paths"],
             "summary_text": summary,
@@ -720,8 +727,9 @@ def create_server(
             model=model,
             api_key=api_key,
         )
-        if len(questions) == 1:
-            q_id, q_cfg = next(iter(questions.items()))
+        normalized_questions = eval_res["questions"]
+        if len(normalized_questions) == 1:
+            q_id, q_cfg = next(iter(normalized_questions.items()))
             q_type = q_cfg.get("type", "evaluate")
             ans = eval_res["answers"].get(q_id, {})
             if q_type == "noul":
@@ -735,12 +743,15 @@ def create_server(
                 kind = "score"
             else:
                 summary = _summarize_evaluate(
-                    questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
+                    normalized_questions,
+                    eval_res["answers"],
+                    eval_res["usage"],
+                    eval_res["latency_ms"],
                 )
                 kind = "evaluate"
         else:
             summary = _summarize_evaluate(
-                questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
+                normalized_questions, eval_res["answers"], eval_res["usage"], eval_res["latency_ms"]
             )
             kind = "evaluate"
 
@@ -752,7 +763,7 @@ def create_server(
             input_tokens=eval_res["usage"]["input_tokens"],
             input_tokens_by_modality=eval_res["usage"]["input_tokens_by_modality"],
             state=state,
-            questions=questions,
+            questions=normalized_questions,
             answers=eval_res["answers"],
             summary_text=summary,
             label=label or "UI Evaluation",
@@ -769,13 +780,17 @@ def create_server(
     ) -> dict[str, Any]:
         if not questions:
             raise ToolError("At least one question is required.")
+        normalized_questions = _normalize_questions(questions)
         resolved_model = resolve_default_model(model)
         num_runs = max(2, min(int(runs), 7))
         started = time.perf_counter()
         per_run = await asyncio.gather(
             *[
                 _raw_evaluate(
-                    state=state, questions=questions, model=resolved_model, api_key=api_key
+                    state=state,
+                    questions=normalized_questions,
+                    model=resolved_model,
+                    api_key=api_key,
                 )
                 for _ in range(num_runs)
             ]
@@ -783,10 +798,10 @@ def create_server(
         total_latency_ms = round((time.perf_counter() - started) * 1000, 1)
         total_input_tokens = sum(r["usage"]["input_tokens"] for r in per_run)
         merged_modality_tokens = _merge_modality_tokens(list(per_run))
-        aggregated = _aggregate_ensemble(questions, list(per_run))
+        aggregated = _aggregate_ensemble(normalized_questions, list(per_run))
 
         summary = (
-            f"[ensemble x{num_runs}] {len(questions)} questions | "
+            f"[ensemble x{num_runs}] {len(normalized_questions)} questions | "
             f"{total_input_tokens} total in tokens | {total_latency_ms:.1f}ms wall"
         )
         stored = store.save_run(
@@ -797,7 +812,7 @@ def create_server(
             input_tokens=total_input_tokens,
             input_tokens_by_modality=merged_modality_tokens,
             state=state,
-            questions=questions,
+            questions=normalized_questions,
             answers=aggregated,
             summary_text=summary,
             label=label or f"Ensemble x{num_runs}",
